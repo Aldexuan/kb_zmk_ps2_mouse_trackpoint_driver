@@ -1,6 +1,5 @@
 /.vscode
 .DS_Store
+__pycache__/
 /zmk-config-example
-/.kiro
-/docs
-/ck
+*.pyc

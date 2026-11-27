@@ -50,7 +50,7 @@ PINCTRL_DT_DEFINE(DT_INST_BUS(0));
 // But we also don't want to hand it off at a low priority, since the PS/2
 // packets must be dealt with quickly. So we use a fairly high priority.
 #define PS2_UART_WORK_QUEUE_CB_PRIORITY 2
-#define PS2_UART_WORK_QUEUE_CB_STACK_SIZE 1024
+#define PS2_UART_WORK_QUEUE_CB_STACK_SIZE 2048
 
 /*
  * PS/2 Defines
@@ -582,7 +582,7 @@ void ps2_uart_read_process_received_byte(uint8_t byte) {
 
     int err;
 
-    // LOG_DBG("UART Received: 0x%x", byte);
+    LOG_DBG("UART Received: 0x%x", byte);
 
     err = ps2_uart_read_err_check(config->uart_dev);
     if (err != 0) {
@@ -596,7 +596,7 @@ void ps2_uart_read_process_received_byte(uint8_t byte) {
         }
     }
 
-    // LOG_DBG("Received byte: 0x%x", byte);
+    LOG_DBG("Received byte: 0x%x", byte);
 
     // If write_byte_await_response() is waiting, we notify
     // the blocked write process of whether it was a success or not.

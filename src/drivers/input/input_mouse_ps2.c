@@ -246,9 +246,6 @@ struct zmk_mouse_ps2_config {
     struct gpio_dt_spec rst_gpio;
     int rst_gpio_port_num;
 
-    struct gpio_dt_spec vcc_gpio;
-    int vcc_gpio_port_num;
-
     bool scroll_mode;
     bool disable_clicking;
     int sampling_rate;
@@ -278,7 +275,7 @@ struct zmk_mouse_ps2_data {
     const struct device *dev;
     struct gpio_dt_spec rst_gpio; /* GPIO used for Power-On-Reset line */
 
-    K_THREAD_STACK_MEMBER(thread_stack, MOUSE_PS2_THREAD_STACK_SIZE);
+    K_KERNEL_STACK_MEMBER(thread_stack, MOUSE_PS2_THREAD_STACK_SIZE);
     struct k_thread thread;
 
     zmk_mouse_ps2_packet_mode packet_mode;
@@ -331,19 +328,6 @@ static const struct zmk_mouse_ps2_config zmk_mouse_ps2_config = {
             .dt_flags = 0,
         },
     .rst_gpio_port_num = 0,
-#endif
-
-#if DT_INST_NODE_HAS_PROP(0, vcc_gpios)
-    .vcc_gpio = GPIO_DT_SPEC_INST_GET(0, vcc_gpios),
-    .vcc_gpio_port_num = DT_PROP(DT_INST_PHANDLE(0, vcc_gpios), port),
-#else
-    .vcc_gpio =
-        {
-            .port = NULL,
-            .pin = 0,
-            .dt_flags = 0,
-        },
-    .vcc_gpio_port_num = 0,
 #endif
 
     .scroll_mode = DT_INST_PROP_OR(0, scroll_mode, false),
@@ -405,8 +389,6 @@ static int allowed_sampling_rates[] = {
 
 int zmk_mouse_ps2_settings_save();
 void zmk_mouse_ps2_apply_tp_settings(void);
-int zmk_mouse_ps2_init_power_on_reset(void);
-int zmk_mouse_ps2_init_wait_for_mouse(const struct device *dev);
 
 /*
  * Helpers
@@ -426,16 +408,17 @@ void zmk_mouse_ps2_activity_move_mouse(int16_t mov_x, int16_t mov_y);
 void zmk_mouse_ps2_activity_scroll(int8_t scroll_y);
 void zmk_mouse_ps2_activity_click_buttons(bool button_l, bool button_m, bool button_r);
 void zmk_mouse_ps2_activity_reset_packet_buffer();
-void zmk_mouse_ps2_request_wake_up_discard(uint8_t packets);
-void zmk_mouse_ps2_release_all_buttons(void);
-void zmk_mouse_ps2_activity_reset_prev_packet();
-void zmk_mouse_ps2_start_wake_deadzone(void);
-static void zmk_mouse_ps2_vcc_set(bool powered);
 struct zmk_mouse_ps2_packet
 zmk_mouse_ps2_activity_parse_packet_buffer(zmk_mouse_ps2_packet_mode packet_mode,
                                            uint8_t packet_state, uint8_t packet_x, uint8_t packet_y,
                                            uint8_t packet_extra);
 void zmk_mouse_ps2_activity_toggle_layer();
+
+void zmk_mouse_ps2_release_all_buttons(void);
+void zmk_mouse_ps2_request_wake_up_discard(uint8_t packets);
+void zmk_mouse_ps2_activity_reset_prev_packet(void);
+void zmk_mouse_ps2_start_wake_deadzone(void);
+static void zmk_mouse_ps2_vcc_set(bool powered);
 
 // Called by the PS/2 driver whenver the mouse sends a byte and
 // reporting is enabled through `zmk_mouse_ps2_activity_reporting_enable`.
@@ -443,8 +426,6 @@ void zmk_mouse_ps2_activity_callback(const struct device *ps2_device, uint8_t by
     struct zmk_mouse_ps2_data *data = &zmk_mouse_ps2_data;
 
     k_work_cancel_delayable(&data->packet_buffer_timeout);
-
-    // LOG_DBG("Received mouse movement data: 0x%x", byte);
 
     /* Byte-level resynchronisation.
      *
@@ -471,6 +452,8 @@ void zmk_mouse_ps2_activity_callback(const struct device *ps2_device, uint8_t by
         zmk_mouse_ps2_activity_reset_packet_buffer();
     }
     data->last_byte_time = now;
+
+    // LOG_DBG("Received mouse movement data: 0x%x", byte);
 
     data->packet_buffer[data->packet_idx] = byte;
 
@@ -504,12 +487,23 @@ void zmk_mouse_ps2_activity_callback(const struct device *ps2_device, uint8_t by
 }
 
 void zmk_mouse_ps2_activity_abort_cmd(char *reason) {
-    // const struct zmk_mouse_ps2_config *config = &zmk_mouse_ps2_config;
+#if IS_ENABLED(CONFIG_ZMK_INPUT_MOUSE_PS2_RESEND_ON_ABORT)
+    const struct zmk_mouse_ps2_config *config = &zmk_mouse_ps2_config;
+    const struct device *ps2_device = config->ps2_device;
 
-    // LOG_ERR("PS/2 Mouse cmd buffer is out of aligment. Requesting resend: %s", reason);
-    // ps2_write(ps2_device, MOUSE_PS2_CMD_RESEND[0]);
-    LOG_ERR(
-        "PS/2 Mouse cmd buffer is out of alignment. igoring..."); // resend somehow make it worse
+    LOG_ERR("PS/2 Mouse cmd buffer is out of alignment. Requesting resend: %s", reason);
+    ps2_write(ps2_device, MOUSE_PS2_CMD_RESEND[0]);
+#else
+    /* 0.1 robustness strategy (default): do NOT request a resend here.
+     *
+     * The device is already mid-stream when the misalignment is noticed, and an
+     * extra 0xFE makes it inject the retransmitted bytes into a stream that is
+     * still running, which compounds the byte shift instead of removing it.
+     * Recovery is handled by the bit-3 alignment check, the inter-packet gap
+     * re-anchor and the packet timeout instead. Enable
+     * ZMK_INPUT_MOUSE_PS2_RESEND_ON_ABORT to restore the upstream 0.3 behaviour. */
+    LOG_ERR("PS/2 Mouse cmd buffer is out of alignment. Ignoring (resend disabled): %s", reason);
+#endif
 
     zmk_mouse_ps2_activity_reset_packet_buffer();
 }
@@ -851,47 +845,6 @@ static bool zmk_mouse_ps2_is_non_zero_1d_movement(int16_t speed) { return speed 
 void zmk_mouse_ps2_activity_move_mouse(int16_t mov_x, int16_t mov_y) {
     struct zmk_mouse_ps2_data *data = &zmk_mouse_ps2_data;
     int ret = 0;
-
-    /* Deadzone filter: TrackPoints produce occasional 1-unit noise packets
-     * even when completely untouched. If we report these to ZMK, the
-     * activity timer resets and the keyboard never enters idle/sleep.
-     * Drop packets where BOTH axes are within the deadzone. */
-    const int deadzone = 1;
-    if (abs(mov_x) <= deadzone && abs(mov_y) <= deadzone) {
-        return;
-    }
-
-#if IS_ENABLED(CONFIG_ZMK_INPUT_MOUSE_PS2_ACCEL)
-    /* MCU-side non-linear acceleration.
-     *
-     * Inspired by the exponential curve in trackpoint_0x15.c (I2C driver).
-     * That driver uses expf(speed * k); we replicate the effect using pure
-     * integer arithmetic since nRF52 has no hardware FPU.
-     *
-     * Formula: mult_pct = 100 + dist * FACTOR
-     *   dist     = |dx| + |dy|  (Manhattan length of the packet vector)
-     *   FACTOR   = CONFIG_ZMK_INPUT_MOUSE_PS2_ACCEL_FACTOR   (default 8)
-     *   cap      = CONFIG_ZMK_INPUT_MOUSE_PS2_ACCEL_MAX_MULT_PCT (default 250)
-     *
-     * Example (FACTOR=8, cap=250):
-     *   dist= 2 (very light) → 1.16x
-     *   dist= 5 (light)      → 1.40x
-     *   dist=10 (medium)     → 1.80x
-     *   dist=19 (strong)     → 2.52x → capped at 2.50x
-     *
-     * Scaling is applied to the integer values directly; the >>7 shift
-     * (divide-by-128) keeps the multiply-accumulate in 32-bit range. */
-    {
-        int dist = abs((int)mov_x) + abs((int)mov_y);
-        int mult_pct = 100 + dist * CONFIG_ZMK_INPUT_MOUSE_PS2_ACCEL_FACTOR;
-        if (mult_pct > CONFIG_ZMK_INPUT_MOUSE_PS2_ACCEL_MAX_MULT_PCT) {
-            mult_pct = CONFIG_ZMK_INPUT_MOUSE_PS2_ACCEL_MAX_MULT_PCT;
-        }
-        /* Apply multiplier: val * mult_pct / 100 using 32-bit intermediates */
-        mov_x = (int16_t)(((int32_t)mov_x * mult_pct) / 100);
-        mov_y = (int16_t)(((int32_t)mov_y * mult_pct) / 100);
-    }
-#endif /* CONFIG_ZMK_INPUT_MOUSE_PS2_ACCEL */
 
     bool have_x = zmk_mouse_ps2_is_non_zero_1d_movement(mov_x);
     bool have_y = zmk_mouse_ps2_is_non_zero_1d_movement(mov_y);
@@ -1853,21 +1806,6 @@ int zmk_mouse_ps2_tp_pts_threshold_change(int amount) {
  * State Saving
  */
 
-/* Debounce window for flushing PS/2 mouse settings to flash.
- *
- * Deliberately NOT CONFIG_ZMK_SETTINGS_SAVE_DEBOUNCE. That is a global ZMK
- * setting whose upstream default is 60s, which is long enough for the board to
- * enter deep sleep before the write ever lands. When that happens the MCU
- * powers down, the pending work item dies with the RAM it lived in, and every
- * runtime adjustment made through `&mms` is silently lost: the new value is
- * live in the TrackPoint until the next boot, then reverts to whatever is in
- * flash. Raising the global would change the save cadence of every other ZMK
- * subsystem, so this driver keeps its own shorter window instead.
- *
- * A short window is safe here: these saves happen only when the user actively
- * adjusts a setting, and each one writes four single-byte values. */
-#define MOUSE_PS2_SETTINGS_SAVE_DEBOUNCE_MS 10000
-
 #if IS_ENABLED(CONFIG_SETTINGS)
 
 struct k_work_delayable zmk_mouse_ps2_save_work;
@@ -1919,7 +1857,7 @@ int zmk_mouse_ps2_settings_save() {
 
 #if IS_ENABLED(CONFIG_SETTINGS)
     int ret =
-        k_work_reschedule(&zmk_mouse_ps2_save_work, K_MSEC(MOUSE_PS2_SETTINGS_SAVE_DEBOUNCE_MS));
+        k_work_reschedule(&zmk_mouse_ps2_save_work, K_MSEC(CONFIG_ZMK_SETTINGS_SAVE_DEBOUNCE));
     return MIN(ret, 0);
 #else
     return 0;
@@ -2074,6 +2012,8 @@ int zmk_mouse_ps2_settings_init() {
  */
 
 static void zmk_mouse_ps2_init_thread(int dev_ptr, int unused);
+int zmk_mouse_ps2_init_power_on_reset();
+int zmk_mouse_ps2_init_wait_for_mouse(const struct device *dev);
 
 static int zmk_mouse_ps2_init(const struct device *dev) {
     LOG_DBG("Inside zmk_mouse_ps2_init");
@@ -2307,9 +2247,6 @@ int zmk_mouse_ps2_init_wait_for_mouse(const struct device *dev) {
 
     return 1;
 }
-
-// Depends on the UART and PS2 init priorities, which are 55 and 45 by default
-#define ZMK_MOUSE_PS2_INIT_PRIORITY 90
 
 /*
  * ------------------------------------------------------------------
@@ -2668,90 +2605,8 @@ int zmk_mouse_ps2_power_up(void) { return 0; }
 
 #endif /* CONFIG_ZMK_INPUT_MOUSE_PS2_IDLE_POWER_SAVING */
 
-/*
- * Full device reset — callable from any context (key behavior, work queue).
- * Performs a complete VCC power cycle + POR + re-init, equivalent to
- * physically unplugging the keyboard and plugging it back in.
- *
- * Works regardless of whether IDLE_POWER_SAVING is enabled:
- * - If enabled: uses the existing power_down/up infrastructure.
- * - If disabled: does a minimal reset (disable reporting → POR → re-init).
- */
-static void zmk_mouse_ps2_reset_device_work_cb(struct k_work *work);
-static K_WORK_DEFINE(zmk_mouse_ps2_reset_device_work, zmk_mouse_ps2_reset_device_work_cb);
-
-static void zmk_mouse_ps2_reset_device_work_cb(struct k_work *work) {
-    ARG_UNUSED(work);
-
-    LOG_INF("TrackPoint full reset triggered by user");
-
-    /* CRITICAL: Release any mouse buttons that may be "stuck" in the
-     * pressed state due to garbage bytes being interpreted as button
-     * presses during a desync event. If we don't do this, the host
-     * computer will remain in a drag/select state even after the TP
-     * is reset, because it never received the button release event. */
-    zmk_mouse_ps2_release_all_buttons();
-
-#if IS_ENABLED(CONFIG_ZMK_INPUT_MOUSE_PS2_IDLE_POWER_SAVING)
-    /* Use the full VCC power cycle path */
-    zmk_mouse_ps2_power_down();
-    k_sleep(K_MSEC(200)); /* Let TP caps discharge */
-    zmk_mouse_ps2_power_up();
-#else
-    /* Reset via the RST pin only, mirroring the ordering power_up() uses.
-     *
-     * Exactly ONE reset mechanism runs here, never two. This path used to send
-     * 0xFF as well, 500ms before asserting RST, and the two overlapped: 0xFF
-     * starts a self test that the IBM spec times at 600ms, so the 500ms sleep
-     * expired while it was still running and RST cut it off partway through.
-     * init_wait_for_mouse() then read the truncated remains instead of 0xAA,
-     * took them for a failed self test, and sent yet another 0xFF (see the
-     * `read_val != MOUSE_PS2_RESP_SELF_TEST_PASS` branch) — - each retry
-     * stacking one more reset onto an unfinished one, so the byte stream never
-     * realigned and the pointer stayed dead until the MCU restarted.
-     *
-     * power_up() documents the same hazard from the other side: it deliberately
-     * does not send 0xFF after its own POR, because a second reset re-triggers
-     * calibration. Doing one reset and letting it finish is what makes this
-     * work. */
-    zmk_mouse_ps2_activity_reporting_disable();
-
-    /* Holds RST for POWER_ON_RESET_TIME (600ms), then releases it. */
-    zmk_mouse_ps2_init_power_on_reset();
-
-    /* Let the self test that POR just started actually complete before reading,
-     * the same settle the wake path takes. */
-    k_sleep(K_MSEC(CONFIG_ZMK_INPUT_MOUSE_PS2_POST_POR_SETTLE_MS));
-
-    /* Re-detect device (consumes the 0xAA / 0x00 the POR produced) */
-    int err = zmk_mouse_ps2_init_wait_for_mouse(zmk_mouse_ps2_data.dev);
-    if (err) {
-        LOG_ERR("TP reset: device did not respond");
-    }
-
-    /* Clear parser state. This path also ran a POR, so the TrackPoint will have
-     * recalibrated and needs the same drift handling as the wake path. */
-    zmk_mouse_ps2_activity_reset_packet_buffer();
-    zmk_mouse_ps2_activity_reset_prev_packet();
-    zmk_mouse_ps2_request_wake_up_discard(10);
-    zmk_mouse_ps2_start_wake_deadzone();
-
-    /* Re-apply settings */
-    zmk_mouse_ps2_apply_tp_settings_impl(true);
-
-    /* Re-enable reporting */
-    zmk_mouse_ps2_activity_reporting_enable();
-#endif
-
-    LOG_INF("TrackPoint full reset complete");
-}
-
-int zmk_mouse_ps2_reset_device(void) {
-    /* Runs the full VCC power-cycle + POR (~1s of blocking work). Route it to
-     * the dedicated queue so it never stalls keyboard input. */
-    zmk_mouse_ps2_submit_work(&zmk_mouse_ps2_reset_device_work);
-    return 0;
-}
+// Depends on the UART and PS2 init priorities, which are 55 and 45 by default
+#define ZMK_MOUSE_PS2_INIT_PRIORITY 90
 
 DEVICE_DT_INST_DEFINE(0, &zmk_mouse_ps2_init, NULL, &zmk_mouse_ps2_data, &zmk_mouse_ps2_config,
                       POST_KERNEL, ZMK_MOUSE_PS2_INIT_PRIORITY, NULL);

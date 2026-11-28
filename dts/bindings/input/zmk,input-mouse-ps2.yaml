@@ -77,3 +77,101 @@ properties:
   tp-xy-swap:
     type: boolean
     description: Swaps the x and y axis on the trackpoint. Only works with some trackpoint devices, but may be properly considered by the trackpoint's acceleration features (which may or may not have an impact). Alternatively consider achieving the same effect with the `&zip_xy_transform` input processor on the `zmk,input-listener` (`INPUT_TRANSFORM_XY_SWAP`).
+
+  scroll-mode-key-position:
+    type: int
+    default: -1
+    description: |
+      Key position that activates scroll mode while held (zero-latency,
+      recommended over scroll-layer). Set to -1 (default) to disable.
+
+  snipe-mode-key-position:
+    type: int
+    default: -1
+    description: |
+      Key position that activates snipe (slow precision) mode while held
+      (zero-latency, recommended over snipe-layer). Set to -1 (default) to
+      disable.
+
+  scroll-layer:
+    type: int
+    default: -1
+    description: |
+      Layer that activates scroll mode while it is the highest active layer.
+      Set to -1 (default) to disable.
+
+  snipe-layer:
+    type: int
+    default: -1
+    description: |
+      Layer that activates snipe (slow precision) mode while it is the highest
+      active layer. Should not be the same value as scroll-layer. Set to -1
+      (default) to disable.
+
+  scroll-deadzone:
+    type: int
+    default: 2
+    description: |
+      Minimum absolute motion value (per axis) required to register as scroll
+      input in scroll mode. Values at or below this threshold are treated as
+      noise and damp the scroll accumulator instead.
+
+  scroll-divisor-slow:
+    type: int
+    default: 60
+    description: |
+      Divisor used for slow scroll movements in scroll mode. Higher = more
+      input needed per scroll tick. The effective divisor interpolates between
+      slow and fast based on input magnitude.
+
+  scroll-divisor-fast:
+    type: int
+    default: 20
+    description: |
+      Divisor used for fast scroll movements in scroll mode. Lower = less input
+      needed per scroll tick.
+
+  scroll-input-max:
+    type: int
+    default: 128
+    description: |
+      Input magnitude at which the scroll divisor reaches its minimum
+      (scroll-divisor-fast). Values above this are clamped.
+
+  scroll-dominant-axis:
+    type: boolean
+    description: |
+      When enabled, scroll mode locks to the dominant axis (within a 3:2
+      ratio) and zeroes the weaker axis, preventing diagonal scrolling.
+
+  snipe-divisor:
+    type: int
+    default: 2
+    description: |
+      Divisor applied to cursor movement in snipe mode. Default 2 = half speed.
+      Higher values = slower / more precise.
+
+  xy-swap:
+    type: boolean
+    description: |
+      Scroll-path axis correction. Set the same value as INPUT_TRANSFORM_XY_SWAP
+      on the listener's `input-processors` so scroll directions match the cursor
+      when scroll mode converts movement to wheel events.
+
+  x-invert:
+    type: boolean
+    description: Scroll-path axis correction; mirror INPUT_TRANSFORM_X_INVERT.
+
+  y-invert:
+    type: boolean
+    description: Scroll-path axis correction; mirror INPUT_TRANSFORM_Y_INVERT.
+
+  scale-multiplier:
+    type: int
+    default: 1
+    description: Scroll-path scale numerator; mirror the listener's `zip_xy_scaler`.
+
+  scale-divisor:
+    type: int
+    default: 1
+    description: Scroll-path scale denominator; mirror the listener's `zip_xy_scaler`.

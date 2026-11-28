@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include <stdbool.h>
+
 int zmk_mouse_ps2_settings_log();
 int zmk_mouse_ps2_settings_reset();
 
@@ -37,3 +39,22 @@ int zmk_mouse_ps2_submit_work(struct k_work *work);
  */
 int zmk_mouse_ps2_power_down(void);
 int zmk_mouse_ps2_power_up(void);
+
+/*
+ * Full device reset (MS_TP_RESET): VCC power-cycle + POR + re-init, equivalent
+ * to unplugging and re-plugging the keyboard. Runs on the driver's dedicated
+ * maintenance work queue, so it is safe to call from the keymap thread.
+ */
+int zmk_mouse_ps2_reset_device(void);
+
+/*
+ * Slow mode: halves cursor movement while enabled (precise positioning).
+ */
+int zmk_mouse_ps2_slow_mode_toggle(void);
+int zmk_mouse_ps2_slow_mode_set(bool enable);
+
+/*
+ * Scroll speed adjustment for scroll mode: offsets the scroll divisor pair.
+ * Range -50..+50. Positive = slower scrolling, negative = faster.
+ */
+int zmk_mouse_ps2_scroll_speed_adjust(int amount);

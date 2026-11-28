@@ -20,6 +20,10 @@
 #include <zephyr/settings/settings.h>
 #include <zephyr/sys/util.h>
 
+#include <zmk/event_manager.h>
+#include <zmk/events/position_state_changed.h>
+#include <zmk/keymap.h>
+
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
 /*
@@ -245,6 +249,8 @@ struct zmk_mouse_ps2_config {
     const struct device *ps2_device;
     struct gpio_dt_spec rst_gpio;
     int rst_gpio_port_num;
+    struct gpio_dt_spec vcc_gpio; /* GPIO controlling the device's VCC rail */
+    int vcc_gpio_port_num;
 
     bool scroll_mode;
     bool disable_clicking;
@@ -258,6 +264,29 @@ struct zmk_mouse_ps2_config {
     bool tp_x_invert;
     bool tp_y_invert;
     bool tp_xy_swap;
+
+    /* Mouse-mode behavior (ported from 0.1's zmk,input-listener-ps2).
+     * Scroll / snipe mode are selected either by a physical key position
+     * (preferred, zero-latency) or by the highest active layer (fallback). */
+    int scroll_mode_key_position; /* -1 = disabled */
+    int snipe_mode_key_position;  /* -1 = disabled */
+    int scroll_layer;             /* -1 = disabled */
+    int snipe_layer;              /* -1 = disabled */
+    int scroll_deadzone;
+    int scroll_divisor_slow;
+    int scroll_divisor_fast;
+    int scroll_input_max;
+    bool scroll_dominant_axis;
+    int snipe_divisor;
+
+    /* Direction correction used by the scroll-conversion path only. Keep in
+     * sync with the input-transform / scaler processors on the listener so
+     * scroll directions and magnitudes match the cursor. */
+    bool xy_swap;
+    bool x_invert;
+    bool y_invert;
+    int scale_multiplier;
+    int scale_divisor;
 };
 
 struct zmk_mouse_ps2_packet {
@@ -312,6 +341,17 @@ struct zmk_mouse_ps2_data {
     // Zero means "not in a wake window".
     uint32_t wake_deadzone_until;
     uint32_t wake_deadzone_start;
+
+    /* Runtime behavioral state (ported from 0.1's zmk,input-listener-ps2). */
+    bool slow_mode_enabled;          /* Slow mode: halve cursor speed */
+    int16_t scroll_speed_adjustment; /* Scroll divisor offset, -50..+50; positive = slower */
+
+    bool scroll_mode_key_pressed;  /* Set by the position-state listener */
+    bool snipe_mode_key_pressed;   /* Set by the position-state listener */
+    bool in_scroll_mode;           /* Scroll mode was active on the previous movement */
+    int16_t scroll_residue_x;      /* Horizontal scroll accumulator */
+    int16_t scroll_residue_y;      /* Vertical scroll accumulator */
+    int64_t scroll_last_activity_ms; /* Watchdog: last scroll processing timestamp */
 };
 
 static const struct zmk_mouse_ps2_config zmk_mouse_ps2_config = {
@@ -330,6 +370,19 @@ static const struct zmk_mouse_ps2_config zmk_mouse_ps2_config = {
     .rst_gpio_port_num = 0,
 #endif
 
+#if DT_INST_NODE_HAS_PROP(0, vcc_gpios)
+    .vcc_gpio = GPIO_DT_SPEC_INST_GET(0, vcc_gpios),
+    .vcc_gpio_port_num = DT_PROP(DT_INST_PHANDLE(0, vcc_gpios), port),
+#else
+    .vcc_gpio =
+        {
+            .port = NULL,
+            .pin = 0,
+            .dt_flags = 0,
+        },
+    .vcc_gpio_port_num = 0,
+#endif
+
     .scroll_mode = DT_INST_PROP_OR(0, scroll_mode, false),
     .disable_clicking = DT_INST_PROP_OR(0, disable_clicking, false),
     .sampling_rate = DT_INST_PROP_OR(0, sampling_rate, MOUSE_PS2_CMD_SET_SAMPLING_RATE_DEFAULT),
@@ -341,6 +394,22 @@ static const struct zmk_mouse_ps2_config zmk_mouse_ps2_config = {
     .tp_x_invert = DT_INST_PROP_OR(0, tp_x_invert, false),
     .tp_y_invert = DT_INST_PROP_OR(0, tp_y_invert, false),
     .tp_xy_swap = DT_INST_PROP_OR(0, tp_xy_swap, false),
+
+    .scroll_mode_key_position = DT_INST_PROP_OR(0, scroll_mode_key_position, -1),
+    .snipe_mode_key_position = DT_INST_PROP_OR(0, snipe_mode_key_position, -1),
+    .scroll_layer = DT_INST_PROP_OR(0, scroll_layer, -1),
+    .snipe_layer = DT_INST_PROP_OR(0, snipe_layer, -1),
+    .scroll_deadzone = DT_INST_PROP_OR(0, scroll_deadzone, 2),
+    .scroll_divisor_slow = DT_INST_PROP_OR(0, scroll_divisor_slow, 60),
+    .scroll_divisor_fast = DT_INST_PROP_OR(0, scroll_divisor_fast, 20),
+    .scroll_input_max = DT_INST_PROP_OR(0, scroll_input_max, 128),
+    .scroll_dominant_axis = DT_INST_PROP_OR(0, scroll_dominant_axis, false),
+    .snipe_divisor = DT_INST_PROP_OR(0, snipe_divisor, 2),
+    .xy_swap = DT_INST_PROP_OR(0, xy_swap, false),
+    .x_invert = DT_INST_PROP_OR(0, x_invert, false),
+    .y_invert = DT_INST_PROP_OR(0, y_invert, false),
+    .scale_multiplier = DT_INST_PROP_OR(0, scale_multiplier, 1),
+    .scale_divisor = DT_INST_PROP_OR(0, scale_divisor, 1),
 };
 
 static struct zmk_mouse_ps2_data zmk_mouse_ps2_data = {
@@ -842,9 +911,321 @@ zmk_mouse_ps2_activity_parse_packet_buffer(zmk_mouse_ps2_packet_mode packet_mode
 
 static bool zmk_mouse_ps2_is_non_zero_1d_movement(int16_t speed) { return speed != 0; }
 
+/*
+ * Mouse-mode state helpers (0.1 parity).
+ *
+ * Scroll / snipe mode are controlled the same way as in 0.1's
+ * zmk,input-listener-ps2: either by a physical key position (preferred,
+ * zero-latency) or by the highest active layer (fallback). The settings live
+ * on the zmk,input-mouse-ps2 node.
+ */
+static bool zmk_mouse_ps2_in_scroll_mode(const struct zmk_mouse_ps2_config *config,
+                                         struct zmk_mouse_ps2_data *data) {
+    if (config->scroll_mode_key_position >= 0) {
+        return data->scroll_mode_key_pressed;
+    }
+    if (config->scroll_layer >= 0) {
+        return zmk_keymap_highest_layer_active() == config->scroll_layer;
+    }
+    return false;
+}
+
+static bool zmk_mouse_ps2_in_snipe_mode(const struct zmk_mouse_ps2_config *config,
+                                        struct zmk_mouse_ps2_data *data) {
+    if (config->snipe_mode_key_position >= 0) {
+        return data->snipe_mode_key_pressed;
+    }
+    if (config->snipe_layer >= 0) {
+        return zmk_keymap_highest_layer_active() == config->snipe_layer;
+    }
+    return false;
+}
+
+/*
+ * Scroll-mode pipeline (ported 1:1 from 0.1's input-listener-ps2 sync block).
+ *
+ * Converts the packet's (mov_x, mov_y) into horizontal/vertical wheel events:
+ *   - 0.1 applied xy-swap / x-invert / y-invert / scale per event before
+ *     converting X -> HWHEEL and Y -> WHEEL. The same corrections are applied
+ *     here from the driver's copies of those settings, so scroll directions
+ *     and magnitudes match 0.1 exactly. (The official input processors only
+ *     match INPUT_REL_X/Y, so they never touch these wheel events.)
+ *   - dominant-axis locking (3:2), deadzone + residue damping, hybrid divisor
+ *     curve, zero-crossing protection, residue watchdog and a per-frame output
+ *     clamp - all identical to 0.1.
+ * Wheel codes are mapped by the official listener exactly like 0.1 mapped its
+ * own output: HWHEEL -> scroll_set.x, WHEEL -> scroll_set.y.
+ */
+static void zmk_mouse_ps2_scroll_process(const struct zmk_mouse_ps2_config *config,
+                                         struct zmk_mouse_ps2_data *data, int16_t mov_x,
+                                         int16_t mov_y) {
+    /* 0.1 event filter: swap -> invert -> scale, then axis conversion. */
+    int k_x = config->xy_swap ? (config->y_invert ? -1 : 1) : (config->x_invert ? -1 : 1);
+    int k_y = config->xy_swap ? (config->x_invert ? -1 : 1) : (config->y_invert ? -1 : 1);
+    int vx = (int)(((int32_t)mov_x * k_x * config->scale_multiplier) / config->scale_divisor);
+    int vy = (int)(((int32_t)mov_y * k_y * config->scale_multiplier) / config->scale_divisor);
+
+    int sx = config->xy_swap ? -vy : vx; /* Horizontal scroll input */
+    int sy = config->xy_swap ? vx : -vy; /* Vertical scroll input */
+
+    /* Clear residues when entering scroll mode for a smooth start. */
+    if (!data->in_scroll_mode) {
+        data->scroll_residue_x = 0;
+        data->scroll_residue_y = 0;
+        LOG_DBG("Entering scroll mode, residues cleared");
+    }
+    data->in_scroll_mode = true;
+
+    /* Watchdog: clear residues if idle too long. */
+    int64_t now_ms = k_uptime_get();
+    if (data->scroll_last_activity_ms > 0 &&
+        (now_ms - data->scroll_last_activity_ms) > CONFIG_ZMK_INPUT_MOUSE_PS2_SCROLL_WDT_MS) {
+        LOG_DBG("Scroll watchdog: clearing residues after %lldms idle",
+                now_ms - data->scroll_last_activity_ms);
+        data->scroll_residue_x = 0;
+        data->scroll_residue_y = 0;
+    }
+    data->scroll_last_activity_ms = now_ms;
+
+    /* Dominant axis locking: 3:2 ratio, one axis must be 1.5x the other to
+     * "win"; otherwise both are zeroed (diagonal deadzone). */
+    if (config->scroll_dominant_axis) {
+        int abs_sx = abs(sx);
+        int abs_sy = abs(sy);
+
+        if (abs_sy * 2 > abs_sx * 3) {
+            sx = 0; /* pure vertical */
+        } else if (abs_sx * 2 > abs_sy * 3) {
+            sy = 0; /* pure horizontal */
+        } else {
+            sx = 0;
+            sy = 0; /* diagonal deadzone */
+        }
+    }
+
+    /* Process each scroll axis with:
+     *   deadzone -> watchdog/damping -> hybrid divisor -> accumulator */
+    int16_t scroll_out_x = 0;
+    int16_t scroll_out_y = 0;
+
+    /* Save actual divisor for accurate unit conversion in clamping */
+    int actual_divisor_x = 1;
+    int actual_divisor_y = 1;
+
+    /* Calculate base divisor boundaries */
+    int base_divisor_slow = config->scroll_divisor_slow + data->scroll_speed_adjustment;
+    int base_divisor_fast = config->scroll_divisor_fast + data->scroll_speed_adjustment;
+
+    /* Clamp divisor values to safe ranges */
+    if (base_divisor_slow < 10) {
+        base_divisor_slow = 10;
+    }
+    if (base_divisor_fast < 5) {
+        base_divisor_fast = 5;
+    }
+    if (base_divisor_slow > 200) {
+        base_divisor_slow = 200;
+    }
+    if (base_divisor_fast > 100) {
+        base_divisor_fast = 100;
+    }
+
+    /* --- X axis (horizontal scroll) --- */
+    {
+        int abs_val = abs(sx);
+        if (abs_val <= config->scroll_deadzone) {
+            /* Below deadzone: apply damping (3/4 decay) only when no input.
+             * This prevents residual value from triggering on noise. */
+            data->scroll_residue_x = (data->scroll_residue_x * 3) / 4;
+        } else {
+            if (abs_val > config->scroll_input_max) {
+                abs_val = config->scroll_input_max;
+            }
+
+            /* Hybrid divisor curve: 50% Linear + 50% Quadratic
+             * Reduces high-speed explosion while maintaining responsiveness. */
+            int32_t max_val = config->scroll_input_max;
+            int32_t t_linear = abs_val;
+            int32_t t_quad = ((int32_t)abs_val * abs_val) / max_val;
+            int32_t t_hybrid = (t_linear + t_quad) / 2;
+
+            actual_divisor_x =
+                base_divisor_slow -
+                (int)(((int32_t)(base_divisor_slow - base_divisor_fast) * t_hybrid) / max_val);
+            if (actual_divisor_x < 1) {
+                actual_divisor_x = 1;
+            }
+
+            int16_t old_residue_x = data->scroll_residue_x;
+            data->scroll_residue_x += sx;
+
+            /* Progressive zero-crossing protection:
+             * Large residue (>15): clear immediately for fast direction change
+             * Small residue (<=15): keep value to avoid noise-induced clearing */
+            if ((old_residue_x > 0 && data->scroll_residue_x < 0) ||
+                (old_residue_x < 0 && data->scroll_residue_x > 0)) {
+                if (abs(old_residue_x) > 15) {
+                    LOG_DBG("X residue crossed zero (was %d, input %d), clearing", old_residue_x,
+                            sx);
+                    data->scroll_residue_x = 0;
+                }
+            }
+
+            scroll_out_x = data->scroll_residue_x / actual_divisor_x;
+            if (scroll_out_x != 0) {
+                data->scroll_residue_x %= actual_divisor_x;
+            }
+            /* NOTE: no damping when there is input (light-push responsiveness). */
+        }
+    }
+
+    /* --- Y axis (vertical scroll) --- */
+    {
+        int abs_val = abs(sy);
+        if (abs_val <= config->scroll_deadzone) {
+            /* Below deadzone: apply damping (3/4 decay) only when no input.
+             * This prevents residual value from triggering on noise. */
+            data->scroll_residue_y = (data->scroll_residue_y * 3) / 4;
+        } else {
+            if (abs_val > config->scroll_input_max) {
+                abs_val = config->scroll_input_max;
+            }
+
+            /* Hybrid divisor curve: 50% Linear + 50% Quadratic
+             * Reduces high-speed explosion while maintaining responsiveness. */
+            int32_t max_val = config->scroll_input_max;
+            int32_t t_linear = abs_val;
+            int32_t t_quad = ((int32_t)abs_val * abs_val) / max_val;
+            int32_t t_hybrid = (t_linear + t_quad) / 2;
+
+            actual_divisor_y =
+                base_divisor_slow -
+                (int)(((int32_t)(base_divisor_slow - base_divisor_fast) * t_hybrid) / max_val);
+            if (actual_divisor_y < 1) {
+                actual_divisor_y = 1;
+            }
+
+            int16_t old_residue_y = data->scroll_residue_y;
+            data->scroll_residue_y += sy;
+
+            /* Progressive zero-crossing protection:
+             * Large residue (>15): clear immediately for fast direction change
+             * Small residue (<=15): keep value to avoid noise-induced clearing */
+            if ((old_residue_y > 0 && data->scroll_residue_y < 0) ||
+                (old_residue_y < 0 && data->scroll_residue_y > 0)) {
+                if (abs(old_residue_y) > 15) {
+                    LOG_DBG("Y residue crossed zero (was %d, input %d), clearing", old_residue_y,
+                            sy);
+                    data->scroll_residue_y = 0;
+                }
+            }
+
+            scroll_out_y = data->scroll_residue_y / actual_divisor_y;
+            if (scroll_out_y != 0) {
+                data->scroll_residue_y %= actual_divisor_y;
+            }
+            /* NOTE: no damping when there is input (light-push responsiveness). */
+        }
+    }
+
+    /* --- Clamp output per frame for smooth scrolling with unit-accurate truncation --- */
+    const int16_t MAX_SCROLL_PER_FRAME = 2;
+    const int16_t MAX_RESIDUE_ALLOWED = 200;
+
+    /* X axis clamping with truncation (not discard) */
+    if (scroll_out_x > MAX_SCROLL_PER_FRAME) {
+        int16_t excess = scroll_out_x - MAX_SCROLL_PER_FRAME;
+        /* Convert output units back to input units using actual_divisor_x */
+        int32_t target_residue = (int32_t)data->scroll_residue_x + (excess * actual_divisor_x);
+
+        if (target_residue > MAX_RESIDUE_ALLOWED) {
+            data->scroll_residue_x = MAX_RESIDUE_ALLOWED;
+            LOG_DBG("X residue truncated to %d (target was %d)", MAX_RESIDUE_ALLOWED,
+                    (int)target_residue);
+        } else {
+            data->scroll_residue_x = (int16_t)target_residue;
+        }
+        scroll_out_x = MAX_SCROLL_PER_FRAME;
+    } else if (scroll_out_x < -MAX_SCROLL_PER_FRAME) {
+        int16_t excess = scroll_out_x + MAX_SCROLL_PER_FRAME; /* negative */
+        int32_t target_residue = (int32_t)data->scroll_residue_x + (excess * actual_divisor_x);
+
+        if (target_residue < -MAX_RESIDUE_ALLOWED) {
+            data->scroll_residue_x = -MAX_RESIDUE_ALLOWED;
+            LOG_DBG("X residue truncated to %d (target was %d)", -MAX_RESIDUE_ALLOWED,
+                    (int)target_residue);
+        } else {
+            data->scroll_residue_x = (int16_t)target_residue;
+        }
+        scroll_out_x = -MAX_SCROLL_PER_FRAME;
+    }
+
+    /* Y axis clamping with truncation (not discard) */
+    if (scroll_out_y > MAX_SCROLL_PER_FRAME) {
+        int16_t excess = scroll_out_y - MAX_SCROLL_PER_FRAME;
+        /* Convert output units back to input units using actual_divisor_y */
+        int32_t target_residue = (int32_t)data->scroll_residue_y + (excess * actual_divisor_y);
+
+        if (target_residue > MAX_RESIDUE_ALLOWED) {
+            data->scroll_residue_y = MAX_RESIDUE_ALLOWED;
+            LOG_DBG("Y residue truncated to %d (target was %d)", MAX_RESIDUE_ALLOWED,
+                    (int)target_residue);
+        } else {
+            data->scroll_residue_y = (int16_t)target_residue;
+        }
+        scroll_out_y = MAX_SCROLL_PER_FRAME;
+    } else if (scroll_out_y < -MAX_SCROLL_PER_FRAME) {
+        int16_t excess = scroll_out_y + MAX_SCROLL_PER_FRAME; /* negative */
+        int32_t target_residue = (int32_t)data->scroll_residue_y + (excess * actual_divisor_y);
+
+        if (target_residue < -MAX_RESIDUE_ALLOWED) {
+            data->scroll_residue_y = -MAX_RESIDUE_ALLOWED;
+            LOG_DBG("Y residue truncated to %d (target was %d)", -MAX_RESIDUE_ALLOWED,
+                    (int)target_residue);
+        } else {
+            data->scroll_residue_y = (int16_t)target_residue;
+        }
+        scroll_out_y = -MAX_SCROLL_PER_FRAME;
+    }
+
+    if (scroll_out_x != 0 || scroll_out_y != 0) {
+        bool have_x = scroll_out_x != 0;
+        bool have_y = scroll_out_y != 0;
+
+        if (have_x) {
+            input_report_rel(data->dev, INPUT_REL_HWHEEL, (int32_t)scroll_out_x, !have_y,
+                             K_NO_WAIT);
+        }
+        if (have_y) {
+            input_report_rel(data->dev, INPUT_REL_WHEEL, (int32_t)scroll_out_y, true, K_NO_WAIT);
+        }
+    }
+}
+
 void zmk_mouse_ps2_activity_move_mouse(int16_t mov_x, int16_t mov_y) {
     struct zmk_mouse_ps2_data *data = &zmk_mouse_ps2_data;
+    const struct zmk_mouse_ps2_config *config = &zmk_mouse_ps2_config;
     int ret = 0;
+
+    /* Scroll mode: movement is converted to wheel output by the pipeline. */
+    if (zmk_mouse_ps2_in_scroll_mode(config, data)) {
+        zmk_mouse_ps2_scroll_process(config, data, mov_x, mov_y);
+        return;
+    }
+    data->in_scroll_mode = false;
+
+    /* Snipe mode: divide movement for precise targeting. */
+    if (zmk_mouse_ps2_in_snipe_mode(config, data)) {
+        int div = config->snipe_divisor > 0 ? config->snipe_divisor : 2;
+        mov_x = (int16_t)(mov_x / div);
+        mov_y = (int16_t)(mov_y / div);
+    }
+
+    /* Slow mode: halve the cursor speed when enabled. */
+    if (data->slow_mode_enabled) {
+        mov_x /= 2;
+        mov_y /= 2;
+    }
 
     bool have_x = zmk_mouse_ps2_is_non_zero_1d_movement(mov_x);
     bool have_y = zmk_mouse_ps2_is_non_zero_1d_movement(mov_y);
@@ -2604,6 +2985,170 @@ int zmk_mouse_ps2_power_down(void) { return 0; }
 int zmk_mouse_ps2_power_up(void) { return 0; }
 
 #endif /* CONFIG_ZMK_INPUT_MOUSE_PS2_IDLE_POWER_SAVING */
+
+/* ============================================================================
+ * Full device reset (MS_TP_RESET) - ported from 0.1
+ *
+ * Callable from any context (key behavior, work queue). Performs a complete
+ * VCC power cycle + POR + re-init, equivalent to physically unplugging the
+ * keyboard and plugging it back in.
+ *
+ * Works regardless of whether IDLE_POWER_SAVING is enabled:
+ * - If enabled: uses the existing power_down/power_up infrastructure.
+ * - If disabled: does a minimal reset (disable reporting -> POR -> re-init).
+ * ============================================================================ */
+static void zmk_mouse_ps2_reset_device_work_cb(struct k_work *work);
+static K_WORK_DEFINE(zmk_mouse_ps2_reset_device_work, zmk_mouse_ps2_reset_device_work_cb);
+
+static void zmk_mouse_ps2_reset_device_work_cb(struct k_work *work) {
+    ARG_UNUSED(work);
+
+    LOG_INF("TrackPoint full reset triggered by user");
+
+    /* CRITICAL: Release any mouse buttons that may be "stuck" in the
+     * pressed state due to garbage bytes being interpreted as button
+     * presses during a desync event. If we don't do this, the host
+     * computer will remain in a drag/select state even after the TP
+     * is reset, because it never received the button release event. */
+    zmk_mouse_ps2_release_all_buttons();
+
+#if IS_ENABLED(CONFIG_ZMK_INPUT_MOUSE_PS2_IDLE_POWER_SAVING)
+    /* Use the full VCC power cycle path */
+    zmk_mouse_ps2_power_down();
+    k_sleep(K_MSEC(200)); /* Let TP caps discharge */
+    zmk_mouse_ps2_power_up();
+#else
+    /* Reset via the RST pin only, mirroring the ordering power_up() uses.
+     *
+     * Exactly ONE reset mechanism runs here, never two. The 0xFF self test
+     * that the IBM spec times at 600ms must be allowed to finish: overlapping
+     * a second reset onto an unfinished one leaves the byte stream misaligned
+     * and the pointer dead until the MCU restarts. Doing one reset and letting
+     * it finish is what makes this work. */
+    zmk_mouse_ps2_activity_reporting_disable();
+
+    /* Holds RST for POWER_ON_RESET_TIME (600ms), then releases it. */
+    zmk_mouse_ps2_init_power_on_reset();
+
+    /* Let the self test that POR just started actually complete before
+     * reading, the same settle the wake path takes. */
+    k_sleep(K_MSEC(CONFIG_ZMK_INPUT_MOUSE_PS2_POST_POR_SETTLE_MS));
+
+    /* Re-detect device (consumes the 0xAA / 0x00 the POR produced) */
+    int err = zmk_mouse_ps2_init_wait_for_mouse(zmk_mouse_ps2_data.dev);
+    if (err) {
+        LOG_ERR("TP reset: device did not respond");
+    }
+
+    /* Clear parser state. This path also ran a POR, so the TrackPoint will
+     * have recalibrated and needs the same drift handling as the wake path. */
+    zmk_mouse_ps2_activity_reset_packet_buffer();
+    zmk_mouse_ps2_activity_reset_prev_packet();
+    zmk_mouse_ps2_request_wake_up_discard(10);
+    zmk_mouse_ps2_start_wake_deadzone();
+
+    /* Re-apply settings */
+    zmk_mouse_ps2_apply_tp_settings_impl(true);
+
+    /* Re-enable reporting */
+    zmk_mouse_ps2_activity_reporting_enable();
+#endif
+
+    LOG_INF("TrackPoint full reset complete");
+}
+
+int zmk_mouse_ps2_reset_device(void) {
+    /* Runs the full VCC power-cycle + POR (~1s of blocking work). Route it to
+     * the dedicated queue so it never stalls keyboard input. */
+    zmk_mouse_ps2_submit_work(&zmk_mouse_ps2_reset_device_work);
+    return 0;
+}
+
+/* ============================================================================
+ * Slow mode / scroll speed (runtime behavior commands, ported from 0.1)
+ * ============================================================================ */
+int zmk_mouse_ps2_slow_mode_toggle(void) {
+    struct zmk_mouse_ps2_data *data = &zmk_mouse_ps2_data;
+
+    data->slow_mode_enabled = !data->slow_mode_enabled;
+    LOG_INF("Slow mode %s", data->slow_mode_enabled ? "enabled" : "disabled");
+    return 0;
+}
+
+int zmk_mouse_ps2_slow_mode_set(bool enable) {
+    struct zmk_mouse_ps2_data *data = &zmk_mouse_ps2_data;
+
+    data->slow_mode_enabled = enable;
+    LOG_INF("Slow mode %s", enable ? "enabled" : "disabled");
+    return 0;
+}
+
+int zmk_mouse_ps2_scroll_speed_adjust(int amount) {
+    struct zmk_mouse_ps2_data *data = &zmk_mouse_ps2_data;
+
+    int16_t new_adjustment = data->scroll_speed_adjustment + amount;
+
+    /* Limit range to -50 to +50 */
+    if (new_adjustment < -50) {
+        new_adjustment = -50;
+        LOG_WRN("Scroll speed adjustment reached minimum (-50)");
+    } else if (new_adjustment > 50) {
+        new_adjustment = 50;
+        LOG_WRN("Scroll speed adjustment reached maximum (+50)");
+    }
+
+    data->scroll_speed_adjustment = new_adjustment;
+
+    LOG_INF("Scroll speed adjustment: %+d (positive = slower, negative = faster)",
+            new_adjustment);
+
+    return 0;
+}
+
+/* ============================================================================
+ * Position-state listener: zero-latency scroll/snipe key tracking (0.1 parity)
+ *
+ * Subscribes to ZMK's position_state_changed events so mode keys update the
+ * driver state immediately on press/release, before the layer system reacts.
+ * ============================================================================ */
+static int zmk_mouse_ps2_mode_key_listener(const zmk_event_t *eh) {
+    const struct zmk_position_state_changed *ev = as_zmk_position_state_changed(eh);
+    if (!ev) {
+        return ZMK_EV_EVENT_BUBBLE; /* Not our event, continue propagation */
+    }
+
+    struct zmk_mouse_ps2_data *data = &zmk_mouse_ps2_data;
+    const struct zmk_mouse_ps2_config *config = &zmk_mouse_ps2_config;
+
+    /* Scroll mode key detection */
+    if (config->scroll_mode_key_position >= 0 &&
+        ev->position == config->scroll_mode_key_position) {
+        bool old_state = data->scroll_mode_key_pressed;
+        data->scroll_mode_key_pressed = ev->state;
+
+        if (old_state != ev->state) {
+            LOG_INF("Scroll mode key %s (position %d)", ev->state ? "PRESSED" : "RELEASED",
+                    ev->position);
+        }
+    }
+
+    /* Snipe mode key detection */
+    if (config->snipe_mode_key_position >= 0 &&
+        ev->position == config->snipe_mode_key_position) {
+        bool old_state = data->snipe_mode_key_pressed;
+        data->snipe_mode_key_pressed = ev->state;
+
+        if (old_state != ev->state) {
+            LOG_INF("Snipe mode key %s (position %d)", ev->state ? "PRESSED" : "RELEASED",
+                    ev->position);
+        }
+    }
+
+    return ZMK_EV_EVENT_BUBBLE; /* Continue event propagation (don't block) */
+}
+
+ZMK_LISTENER(zmk_mouse_ps2_mode_key_listener, zmk_mouse_ps2_mode_key_listener);
+ZMK_SUBSCRIPTION(zmk_mouse_ps2_mode_key_listener, zmk_position_state_changed);
 
 // Depends on the UART and PS2 init priorities, which are 55 and 45 by default
 #define ZMK_MOUSE_PS2_INIT_PRIORITY 90

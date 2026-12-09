@@ -1,6 +1,6 @@
 add_subdirectory(src/drivers)
 
 target_sources_ifdef(CONFIG_ZMK_BEHAVIOR_MOUSE_SETTING app PRIVATE src/behaviors/behavior_mouse_setting.c)
-target_sources_ifdef(CONFIG_ZMK_INPUT_MOUSE_PS2_IDLE_POWER_SAVING app PRIVATE src/pm/mouse_ps2_idle_pm.c)
+target_sources_ifdef(CONFIG_ZMK_INPUT_MOUSE_PS2_IDLE_HANDLING app PRIVATE src/pm/mouse_ps2_idle_pm.c)
 
 zephyr_include_directories(include)

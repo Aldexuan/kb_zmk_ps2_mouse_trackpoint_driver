@@ -27,23 +27,41 @@ struct k_work;
 int zmk_mouse_ps2_submit_work(struct k_work *work);
 
 /*
- * Idle power-saving API
+ * Idle handling
  *
- * These functions are called by the idle-PM module when ZMK activity state
- * transitions between IDLE and ACTIVE. They are safe to call from a work
- * queue but MUST NOT be called from an ISR (they sleep for hundreds of ms
- * while running the TrackPoint Power-On-Reset sequence).
+ * zmk_mouse_ps2_idle_enter() / _exit() are the only entry points the idle-PM
+ * glue module uses; which primitive they call depends on the configured idle
+ * mode (ZMK_INPUT_MOUSE_PS2_IDLE_SUSPEND vs the legacy ..._IDLE_POWER_SAVING).
+ * Both are safe from a work queue but MUST NOT be called from an ISR: they
+ * block for hundreds of milliseconds.
  *
- * They are no-ops (return 0) if CONFIG_ZMK_INPUT_MOUSE_PS2_IDLE_POWER_SAVING
- * is not enabled.
+ * With ZMK_INPUT_MOUSE_PS2_IDLE_OFF the glue module is not even compiled, so
+ * these are never called from an activity-state change, and they return 0.
+ *
+ * zmk_mouse_ps2_suspend_transport() / _resume_transport() implement the
+ * drift-free mode: reporting off plus a parked bus, VCC untouched, so no
+ * Power-On-Reset and therefore no recalibration on wake. They are idempotent.
+ */
+int zmk_mouse_ps2_idle_enter(void);
+int zmk_mouse_ps2_idle_exit(void);
+
+int zmk_mouse_ps2_suspend_transport(void);
+int zmk_mouse_ps2_resume_transport(void);
+
+/*
+ * Legacy idle power path: cuts VCC. Only used by
+ * ZMK_INPUT_MOUSE_PS2_IDLE_POWER_SAVING; kept public because the glue module
+ * and out-of-tree code may still call them directly.
  */
 int zmk_mouse_ps2_power_down(void);
 int zmk_mouse_ps2_power_up(void);
 
 /*
- * Full device reset (MS_TP_RESET): VCC power-cycle + POR + re-init, equivalent
- * to unplugging and re-plugging the keyboard. Runs on the driver's dedicated
- * maintenance work queue, so it is safe to call from the keymap thread.
+ * Full device reset (MS_TP_RESET): a real VCC power-cycle (rail off, discharge,
+ * rail on, wait out the device's own POR, re-detect, restore settings) whenever
+ * the devicetree exposes vcc-gpios. Falls back to an RST-only reset otherwise.
+ * Runs on the driver's dedicated maintenance work queue, so it is safe to call
+ * from the keymap thread.
  */
 int zmk_mouse_ps2_reset_device(void);
 

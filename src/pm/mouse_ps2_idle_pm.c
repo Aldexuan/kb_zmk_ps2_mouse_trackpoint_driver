@@ -3,14 +3,37 @@
  *
  * SPDX-License-Identifier: MIT
  *
- * Glue module: listens to ZMK activity state transitions and drives
- * the PS/2 mouse / TrackPoint driver into / out of its low-power state.
+ * Optional glue module: maps ZMK activity state changes onto the driver's idle
+ * entry points.
  *
- * The actual heavy lifting (600ms POR, device re-identification, TP
- * setting re-apply) lives in zmk_mouse_ps2_power_up/down().
- * Those calls sleep, so we must never invoke them from the event
- * listener itself (which runs in a restricted context). Instead we
- * schedule work items on the system work queue.
+ * Compilation
+ * -----------
+ * This file is only built for CONFIG_ZMK_INPUT_MOUSE_PS2_IDLE_HANDLING, which
+ * is set by choosing ZMK_INPUT_MOUSE_PS2_IDLE_SUSPEND or the legacy
+ * ZMK_INPUT_MOUSE_PS2_IDLE_POWER_SAVING and is unset for the default
+ * ZMK_INPUT_MOUSE_PS2_IDLE_OFF. With the default there is no listener, no
+ * subscription and no work item, so an activity state change cannot affect the
+ * pointing device in any way.
+ *
+ * Which primitive runs is decided inside the driver (zmk_mouse_ps2_idle_enter
+ * / _exit), so this module stays independent of the selected idle mode:
+ *
+ *   IDLE_SUSPEND       -> stop reporting + park the bus, keep VCC (no POR)
+ *   IDLE_POWER_SAVING  -> the same, then cut VCC (POR + recalibration on wake)
+ *
+ * Trigger / exit
+ * --------------
+ * The trigger is ZMK's own activity state machine - the same signal that dims
+ * the RGB and eventually enters deep sleep - so there is no extra timer here:
+ * CONFIG_ZMK_IDLE_TIMEOUT defines when we act, ZMK_ACTIVITY_ACTIVE undoes it.
+ * A dedicated "parked" flag keeps the common case cheap and correct:
+ *
+ *   - ACTIVE with nothing parked submits no work at all, so normal typing
+ *     never touches the PS/2 maintenance queue.
+ *   - A repeat IDLE (ZMK can emit several) does not re-enter.
+ *   - Both calls block for hundreds of milliseconds, so they are always
+ *     submitted to the driver's own queue rather than run in the listener,
+ *     which executes in a restricted context on the event thread.
  */
 
 #include <zephyr/kernel.h>
@@ -24,42 +47,45 @@
 
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
-static void mouse_ps2_power_down_work_cb(struct k_work *work);
-static void mouse_ps2_power_up_work_cb(struct k_work *work);
+static void mouse_ps2_idle_enter_work_cb(struct k_work *work);
+static void mouse_ps2_idle_exit_work_cb(struct k_work *work);
 
-static K_WORK_DEFINE(mouse_ps2_power_down_work, mouse_ps2_power_down_work_cb);
-static K_WORK_DEFINE(mouse_ps2_power_up_work, mouse_ps2_power_up_work_cb);
+static K_WORK_DEFINE(mouse_ps2_idle_enter_work, mouse_ps2_idle_enter_work_cb);
+static K_WORK_DEFINE(mouse_ps2_idle_exit_work, mouse_ps2_idle_exit_work_cb);
 
-/* Tracks whether the driver is currently "down" so we don't re-enter
- * the down/up sequence on duplicate ACTIVE->ACTIVE transitions. */
-static bool mouse_ps2_is_down = false;
+/*
+ * Set as soon as enter work is queued, cleared once exit work succeeds. It
+ * means "we consider the device parked", not "the device is definitely
+ * parked": if enter reports an error the flag is left set anyway, because the
+ * bus is far more likely to be parked than active by that point, and the only
+ * safe recovery is to run the exit path and let it re-establish reporting.
+ */
+static bool mouse_ps2_is_parked = false;
 
-static void mouse_ps2_power_down_work_cb(struct k_work *work) {
+static void mouse_ps2_idle_enter_work_cb(struct k_work *work) {
     ARG_UNUSED(work);
-    if (mouse_ps2_is_down) {
-        return;
-    }
-    int err = zmk_mouse_ps2_power_down();
-    if (err == 0) {
-        mouse_ps2_is_down = true;
-    } else {
-        LOG_WRN("mouse ps2 power_down failed: %d", err);
+
+    int err = zmk_mouse_ps2_idle_enter();
+    if (err) {
+        /* Keep the flag set: the exit path is idempotent and will bring
+         * reporting back if it is needed. Clearing it here and then never
+         * resuming is what leaves the pointer dead while the keys still work. */
+        LOG_WRN("idle enter failed (%d); recovering on the next active state", err);
     }
 }
 
-static void mouse_ps2_power_up_work_cb(struct k_work *work) {
+static void mouse_ps2_idle_exit_work_cb(struct k_work *work) {
     ARG_UNUSED(work);
-    if (!mouse_ps2_is_down) {
+
+    int err = zmk_mouse_ps2_idle_exit();
+    if (err) {
+        /* Leave the flag set so the next ACTIVE transition retries. Clearing it
+         * would make that retry short-circuit and strand the device. */
+        LOG_WRN("idle exit failed (%d)", err);
         return;
     }
-    int err = zmk_mouse_ps2_power_up();
-    /* Whether or not power_up() succeeded, mark ourselves as "up" so
-     * future IDLE->ACTIVE transitions don't short-circuit out. If it
-     * failed the user can still hit a key which will re-trigger. */
-    mouse_ps2_is_down = false;
-    if (err) {
-        LOG_WRN("mouse ps2 power_up failed: %d", err);
-    }
+
+    mouse_ps2_is_parked = false;
 }
 
 static int mouse_ps2_activity_listener(const zmk_event_t *eh) {
@@ -70,22 +96,46 @@ static int mouse_ps2_activity_listener(const zmk_event_t *eh) {
 
     switch (ev->state) {
     case ZMK_ACTIVITY_ACTIVE:
-        /* Route to the driver's dedicated PS/2 maintenance queue, NOT the
-         * system work queue. power_up() blocks for ~1s (WAKE_DELAY + 600ms POR
-         * + device re-detect + TP re-config). On the system work queue that
-         * would stall ZMK's keyboard input pipeline and delay the key-up of
-         * the very key that woke the board, causing the host to fire typematic
-         * auto-repeat ("first key repeats on idle wake"). */
-        zmk_mouse_ps2_submit_work(&mouse_ps2_power_up_work);
+        /* Nothing to undo unless we parked it. This is the hot path - it runs
+         * on every wake from idle - and it must not queue work when idle
+         * handling never engaged.
+         *
+         * The work goes to the driver's PS/2 maintenance queue, never to the
+         * system work queue: resuming blocks on PS/2 traffic, and on the system
+         * queue that would delay the key-up of the key that woke the board,
+         * which the host turns into typematic auto-repeat. */
+        if (mouse_ps2_is_parked) {
+            /* Queue on the driver's maintenance queue. A negative result means
+             * the work was not queued (the return of k_work_submit_* is 1/0 for
+             * queued/already-queued and negative on failure); keep the flag set
+             * in that case so a later ACTIVE transition tries again instead of
+             * leaving the pointer parked forever. */
+            if (zmk_mouse_ps2_submit_work(&mouse_ps2_idle_exit_work) < 0) {
+                LOG_ERR("Could not queue idle exit; will retry on the next active state");
+            }
+        }
         break;
+
     case ZMK_ACTIVITY_IDLE:
     case ZMK_ACTIVITY_SLEEP:
-        /* In SLEEP, ZMK will cut the whole board anyway via the LDO
-         * deep sleep path. We still queue power_down so that the
-         * driver's internal state (packet buffer, reporting flag)
-         * is reset and on resume we go through the full POR cycle. */
-        zmk_mouse_ps2_submit_work(&mouse_ps2_power_down_work);
+        /* SLEEP is handled the same way as IDLE: on this board the soft-off
+         * path removes power entirely and wake re-runs the driver's init
+         * thread, so there is nothing for us to restore. Parking the bus on the
+         * way in still matters, because it keeps SCL/SDA from back-feeding the
+         * TrackPoint through its ESD clamps while the rail collapses. */
+        if (!mouse_ps2_is_parked) {
+            /* Only claim "parked" once the work is actually queued. Setting the
+             * flag unconditionally left it true with nothing pending when the
+             * submission failed, so the exit path on the next ACTIVE would run
+             * against a bus that was never parked. */
+            if (zmk_mouse_ps2_submit_work(&mouse_ps2_idle_enter_work) < 0) {
+                LOG_ERR("Could not queue idle entry; device stays active");
+            } else {
+                mouse_ps2_is_parked = true;
+            }
+        }
         break;
+
     default:
         break;
     }

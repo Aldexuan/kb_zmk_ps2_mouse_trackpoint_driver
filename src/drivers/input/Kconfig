@@ -100,32 +100,109 @@ config ZMK_INPUT_MOUSE_PS2_RESEND_ON_ABORT
       byte shift instead of fixing it. Enable it for A/B comparison on real
       hardware.
 
-config ZMK_INPUT_MOUSE_PS2_IDLE_POWER_SAVING
-    bool "Automatically power down the PS/2 pointing device when ZMK goes idle"
-    default n
+choice ZMK_INPUT_MOUSE_PS2_IDLE_MODE
+    prompt "PS/2 pointing device behaviour while ZMK is idle"
+    default ZMK_INPUT_MOUSE_PS2_IDLE_OFF
+    help
+      Selects what happens to the TrackPoint / PS/2 mouse when ZMK reports
+      ZMK_ACTIVITY_IDLE or ZMK_ACTIVITY_SLEEP.
+
+      Leave this on the default (ZMK_INPUT_MOUSE_PS2_IDLE_OFF) and the driver
+      behaves exactly as if no idle handling existed at all: no activity
+      listener is compiled, no work items are queued on state changes, and the
+      device stays powered and reporting.
+
+config ZMK_INPUT_MOUSE_PS2_IDLE_OFF
+    bool "Disabled (default): device stays active and powered"
+    help
+      No idle handling. The TrackPoint keeps its VCC rail, its settings and its
+      strain-gauge baseline, so there is never a recalibration event to go
+      wrong. This is the safest choice and costs idle current.
+
+config ZMK_INPUT_MOUSE_PS2_IDLE_SUSPEND
+    bool "Quiesce the bus while idle, keep VCC (no recalibration)"
     select PM_DEVICE
     help
-      When enabled, the driver subscribes to ZMK activity state changes. On entering
-      ZMK_ACTIVITY_IDLE it disables reporting, suspends the underlying PS/2 transport
-      (UART pinctrl -> sleep, SCL pulled low, RX IRQ off) and, if vcc-gpios is defined,
-      cuts VCC to the device. On returning to ZMK_ACTIVITY_ACTIVE the sequence is
-      reversed, Power-On-Reset is re-run, the device is re-identified and all TP
-      settings are re-applied.
+      On entering idle the driver disables data reporting (0xF5), detaches the
+      packet parser, and parks the transport (UART pinctrl -> low power, SCL
+      driven low, RX IRQ off). VCC is deliberately NOT cut: the device keeps
+      its settings and its Z-force zero baseline in RAM, so leaving idle only
+      needs 0xF4 again - no Power-On-Reset, no recalibration, and therefore no
+      post-wake drift.
+
+      Sleep current is reduced by the UART/GPIO/pull-up budget rather than by
+      the device itself. Choose ZMK_INPUT_MOUSE_PS2_IDLE_POWER_SAVING instead
+      if the rail matters more than pointer behaviour on wake.
+
+config ZMK_INPUT_MOUSE_PS2_IDLE_POWER_SAVING
+    bool "Legacy: cut VCC while idle (re-runs POR and recalibrates on wake)"
+    select PM_DEVICE
+    help
+      The original behaviour: on idle, reporting is disabled, the transport is
+      parked and VCC is cut; on wake, VCC is restored, Power-On-Reset is re-run,
+      the device is re-identified and all TP settings are re-applied.
+
+      This is the only mode that actually removes the device's idle draw, but
+      every wake is a fresh power-on: the TrackPoint re-runs its strain-gauge
+      zero calibration, and if the stick is loaded at that moment the baseline
+      latches off and the cursor drifts until internal correction converges.
+      Enable only if you accept that, or pair it with a larger
+      ZMK_INPUT_MOUSE_PS2_WAKE_DEADZONE_MS / _POST_POR_SETTLE_MS.
+endchoice
+
+# Internal: true when some form of idle handling is compiled in. Keeps the
+# glue module out of the build (and the activity subscription out of the
+# event system) unless the user explicitly asked for it.
+config ZMK_INPUT_MOUSE_PS2_IDLE_HANDLING
+    bool
+    default y if ZMK_INPUT_MOUSE_PS2_IDLE_SUSPEND || ZMK_INPUT_MOUSE_PS2_IDLE_POWER_SAVING
 
 config ZMK_INPUT_MOUSE_PS2_IDLE_POWER_SAVING_WAKE_DELAY_MS
-    int "Milliseconds to wait after VCC is restored before starting PS/2 handshake"
+    int "Milliseconds to wait after VCC is asserted at driver init (ms)"
     default 200
     help
-      Used both when waking from idle and at driver init, since both assert VCC
-      before talking to the device. It is therefore not gated on
-      ZMK_INPUT_MOUSE_PS2_IDLE_POWER_SAVING.
+      Used by the driver's init thread only, which asserts VCC before running
+      Power-On-Reset. It is not gated on any idle option, because whether a
+      board has a switchable rail is a board property.
 
-      Extra settle time after driving VCC high, before re-running Power-On-Reset.
+      Extra settle time after driving VCC high, before the init path pulses RST.
       The POR sequence itself already waits 600ms with RST asserted, so this only
       covers LDO/cap charge time and — more importantly — gives the TP a fully
       stable VCC rail before its internal Z-force zero calibration runs.
       Shorter values (e.g. 50ms) can cause the calibration to latch a biased
       baseline, which presents as the cursor continuously drifting after wake.
+
+      The MS_TP_RESET power-cycle path uses
+      ZMK_INPUT_MOUSE_PS2_VCC_ON_QUAL_SETTLE_MS instead, because it deliberately
+      does not pulse RST afterwards.
+
+config ZMK_INPUT_MOUSE_PS2_VCC_OFF_DISCHARGE_MS
+    int "How long VCC is held off during a power-cycle (ms)"
+    default 300
+    range 50 2000
+    help
+      Used by the MS_TP_RESET power-cycle path after the rail is switched off.
+
+      The TrackPoint restarts its power-on sequence only once the supply has
+      fallen below its POR threshold. A short blip can reset the digital side
+      while the analog front end and the Z-force zero baseline survive, which
+      shows up as permanent one-direction drift. 300ms is enough for the LDO
+      output and the local decoupling to reach 0V on typical boards.
+
+config ZMK_INPUT_MOUSE_PS2_VCC_ON_QUAL_SETTLE_MS
+    int "Settle time after VCC is restored, before the PS/2 handshake (ms)"
+    default 750
+    range 100 3000
+    help
+      The TrackPoint specifies its Power-On-Reset as 600ms ±20% from the moment
+      power is applied, and ignores the bus until it completes. The power-cycle
+      path therefore waits this long and then talks to the device WITHOUT
+      pulsing RST again - one reset, allowed to finish.
+
+      Do not drop this below the device's specified 600ms +20%: the handshake
+      would then race the self test, read a truncated byte stream, and any
+      follow-up reset would land on a device that is still mid-interview, which
+      is the known way to leave the pointer dead until the next power cycle.
 
 config ZMK_INPUT_MOUSE_PS2_ENABLE_ERROR_MITIGATION
     bool "Tries to mitigate transmission errors. Only useful when using a PS2 driver that is prone to miscommunication like the GPIO bitbanging driver."

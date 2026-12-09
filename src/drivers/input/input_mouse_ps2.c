@@ -332,6 +332,12 @@ struct zmk_mouse_ps2_data {
     // Power saving: Track wake-up packets to discard initial drift
     uint8_t wake_up_packets_to_discard;
 
+    // True while SCL/SDA/RX have been parked by a suspend (idle handling or
+    // the first half of a VCC power-cycle). Used to make suspend/resume
+    // idempotent, so nested callers - e.g. a user reset arriving while the
+    // device is already idled - do not queue PS/2 traffic onto a parked bus.
+    bool transport_parked;
+
     // Uptime (ms) at which the previous activity byte was handled. Used to
     // detect the inter-packet gap and recover byte-level alignment.
     uint32_t last_byte_time;
@@ -488,6 +494,10 @@ void zmk_mouse_ps2_request_wake_up_discard(uint8_t packets);
 void zmk_mouse_ps2_activity_reset_prev_packet(void);
 void zmk_mouse_ps2_start_wake_deadzone(void);
 static void zmk_mouse_ps2_vcc_set(bool powered);
+
+/* Defined with the power-management block further down; forward declared
+ * because the idle power-up path shares the same strict post-POR handshake. */
+static int zmk_mouse_ps2_power_cycle_handshake(const struct device *dev);
 
 // Called by the PS/2 driver whenver the mouse sends a byte and
 // reporting is enabled through `zmk_mouse_ps2_activity_reporting_enable`.
@@ -813,9 +823,18 @@ void zmk_mouse_ps2_activity_process_cmd(zmk_mouse_ps2_packet_mode packet_mode, u
          * We never latch a *press* from an untrusted packet. */
         zmk_mouse_ps2_release_all_buttons();
 
-        // Ask the device to retransmit the last packet
-        const struct zmk_mouse_ps2_config *config = &zmk_mouse_ps2_config;
-        ps2_write(config->ps2_device, 0xFE); // RESEND command
+        /* Recovery policy: go through the same abort path as every other
+         * misalignment, instead of writing 0xFE directly from here.
+         *
+         * This function runs on the packet callback queue, and a ps2_write() is
+         * a fully blocking transaction: it holds the write mutex, reconfigures
+         * pinctrl to write mode and can wait up to 5 x (byte + 300ms) for an
+         * ACK. Doing that while the device is still streaming means every byte
+         * that arrives meanwhile is lost, which makes the desync worse and
+         * stalls the pointer for over a second. With
+         * CONFIG_ZMK_INPUT_MOUSE_PS2_RESEND_ON_ABORT the abort path still sends
+         * the 0xFE, so the old behaviour remains available. */
+        zmk_mouse_ps2_activity_abort_cmd("Abnormal movement");
 
         // Deliberately do not store this packet as prev_packet: it is garbage,
         // and using it as the delta baseline would make the next legitimate
@@ -959,11 +978,18 @@ static bool zmk_mouse_ps2_in_snipe_mode(const struct zmk_mouse_ps2_config *confi
 static void zmk_mouse_ps2_scroll_process(const struct zmk_mouse_ps2_config *config,
                                          struct zmk_mouse_ps2_data *data, int16_t mov_x,
                                          int16_t mov_y) {
+    /* Divisor sanity. These all come straight from devicetree and the hybrid
+     * divisor curve below divides by them on every packet: a 0 in
+     * scale-divisor or scroll-input-max would trap the CPU with a divide-by-zero
+     * on Cortex-M (UsageFault -> hang) instead of merely misbehaving. */
+    const int scale_divisor = config->scale_divisor > 0 ? config->scale_divisor : 1;
+    const int32_t input_max = config->scroll_input_max > 0 ? config->scroll_input_max : 128;
+
     /* 0.1 event filter: swap -> invert -> scale, then axis conversion. */
     int k_x = config->xy_swap ? (config->y_invert ? -1 : 1) : (config->x_invert ? -1 : 1);
     int k_y = config->xy_swap ? (config->x_invert ? -1 : 1) : (config->y_invert ? -1 : 1);
-    int vx = (int)(((int32_t)mov_x * k_x * config->scale_multiplier) / config->scale_divisor);
-    int vy = (int)(((int32_t)mov_y * k_y * config->scale_multiplier) / config->scale_divisor);
+    int vx = (int)(((int32_t)mov_x * k_x * config->scale_multiplier) / scale_divisor);
+    int vy = (int)(((int32_t)mov_y * k_y * config->scale_multiplier) / scale_divisor);
 
     int sx = config->xy_swap ? -vy : vx; /* Horizontal scroll input */
     int sy = config->xy_swap ? vx : -vy; /* Vertical scroll input */
@@ -1038,13 +1064,13 @@ static void zmk_mouse_ps2_scroll_process(const struct zmk_mouse_ps2_config *conf
              * This prevents residual value from triggering on noise. */
             data->scroll_residue_x = (data->scroll_residue_x * 3) / 4;
         } else {
-            if (abs_val > config->scroll_input_max) {
-                abs_val = config->scroll_input_max;
+            if (abs_val > input_max) {
+                abs_val = input_max;
             }
 
             /* Hybrid divisor curve: 50% Linear + 50% Quadratic
              * Reduces high-speed explosion while maintaining responsiveness. */
-            int32_t max_val = config->scroll_input_max;
+            int32_t max_val = input_max;
             int32_t t_linear = abs_val;
             int32_t t_quad = ((int32_t)abs_val * abs_val) / max_val;
             int32_t t_hybrid = (t_linear + t_quad) / 2;
@@ -1087,13 +1113,13 @@ static void zmk_mouse_ps2_scroll_process(const struct zmk_mouse_ps2_config *conf
              * This prevents residual value from triggering on noise. */
             data->scroll_residue_y = (data->scroll_residue_y * 3) / 4;
         } else {
-            if (abs_val > config->scroll_input_max) {
-                abs_val = config->scroll_input_max;
+            if (abs_val > input_max) {
+                abs_val = input_max;
             }
 
             /* Hybrid divisor curve: 50% Linear + 50% Quadratic
              * Reduces high-speed explosion while maintaining responsiveness. */
-            int32_t max_val = config->scroll_input_max;
+            int32_t max_val = input_max;
             int32_t t_linear = abs_val;
             int32_t t_quad = ((int32_t)abs_val * abs_val) / max_val;
             int32_t t_hybrid = (t_linear + t_quad) / 2;
@@ -1254,19 +1280,23 @@ void zmk_mouse_ps2_activity_move_mouse(int16_t mov_x, int16_t mov_y) {
 void zmk_mouse_ps2_release_all_buttons(void) {
     struct zmk_mouse_ps2_data *data = &zmk_mouse_ps2_data;
 
+    /* K_NO_WAIT, not K_FOREVER: this runs on the dedicated PS/2 maintenance
+     * queue, which is also where an incoming VCC power-cycle waits. Blocking
+     * here would stall the reset behind a key report that nobody is going to
+     * consume, which looks exactly like "the reset key does nothing". */
     if (data->button_l_is_held) {
         LOG_INF("Force-releasing button_l");
-        input_report_key(data->dev, INPUT_BTN_0, 0, true, K_FOREVER);
+        input_report_key(data->dev, INPUT_BTN_0, 0, true, K_NO_WAIT);
         data->button_l_is_held = false;
     }
     if (data->button_r_is_held) {
         LOG_INF("Force-releasing button_r");
-        input_report_key(data->dev, INPUT_BTN_1, 0, true, K_FOREVER);
+        input_report_key(data->dev, INPUT_BTN_1, 0, true, K_NO_WAIT);
         data->button_r_is_held = false;
     }
     if (data->button_m_is_held) {
         LOG_INF("Force-releasing button_m");
-        input_report_key(data->dev, INPUT_BTN_2, 0, true, K_FOREVER);
+        input_report_key(data->dev, INPUT_BTN_2, 0, true, K_NO_WAIT);
         data->button_m_is_held = false;
     }
 }
@@ -1340,49 +1370,36 @@ void zmk_mouse_ps2_activity_click_buttons(bool button_l, bool button_m, bool but
         // If it wasn't, we actually send the events.
         if (buttons_pressed > 0 || buttons_released > 0) {
 
-            int buttons_need_reporting = buttons_pressed + buttons_released;
+            bool have_l = button_l_pressed || button_l_released;
+            bool have_r = button_r_pressed || button_r_released;
+            bool have_m = button_m_pressed || button_m_released;
 
-            // Left button
-            if (button_l_pressed) {
-
-                input_report_key(data->dev, INPUT_BTN_0, 1,
-                                 buttons_need_reporting == 1 ? true : false, K_FOREVER);
-                data->button_l_is_held = true;
-            } else if (button_l_released) {
-
-                input_report_key(data->dev, INPUT_BTN_0, 0,
-                                 buttons_need_reporting == 1 ? true : false, K_FOREVER);
-                data->button_l_is_held = false;
+            /* `sync` must be set on exactly the last event of the group: that is
+             * what makes ZMK emit the HID report. The previous version
+             * decremented a running counter after the left and right slots even
+             * when nothing was reported there, so a lone right click (or middle
+             * click) ended up with sync=false and stayed invisible on the host
+             * until the next movement packet flushed it. Deciding per slot from
+             * "are there any later events?" keeps the single-report behaviour
+             * for combined press/release without ever dropping the last one. */
+            if (have_l) {
+                input_report_key(data->dev, INPUT_BTN_0, button_l_pressed ? 1 : 0,
+                                 !(have_r || have_m), K_FOREVER);
+                data->button_l_is_held = button_l_pressed;
             }
-
-            buttons_need_reporting--;
 
             // Right button
-            if (button_r_pressed) {
-
-                input_report_key(data->dev, INPUT_BTN_1, 1,
-                                 buttons_need_reporting == 1 ? true : false, K_FOREVER);
-                data->button_r_is_held = true;
-            } else if (button_r_released) {
-
-                input_report_key(data->dev, INPUT_BTN_1, 0,
-                                 buttons_need_reporting == 1 ? true : false, K_FOREVER);
-                data->button_r_is_held = false;
+            if (have_r) {
+                input_report_key(data->dev, INPUT_BTN_1, button_r_pressed ? 1 : 0, !have_m,
+                                 K_FOREVER);
+                data->button_r_is_held = button_r_pressed;
             }
 
-            buttons_need_reporting--;
-
             // Middle Button
-            if (button_m_pressed) {
-
-                input_report_key(data->dev, INPUT_BTN_2, 1,
-                                 buttons_need_reporting == 1 ? true : false, K_FOREVER);
-                data->button_m_is_held = true;
-            } else if (button_m_released) {
-
-                input_report_key(data->dev, INPUT_BTN_2, 0,
-                                 buttons_need_reporting == 1 ? true : false, K_FOREVER);
-                data->button_m_is_held = false;
+            if (have_m) {
+                input_report_key(data->dev, INPUT_BTN_2, button_m_pressed ? 1 : 0, true,
+                                 K_FOREVER);
+                data->button_m_is_held = button_m_pressed;
             }
         }
     }
@@ -1426,10 +1443,10 @@ struct zmk_mouse_ps2_send_cmd_resp zmk_mouse_ps2_send_cmd(char *cmd, int cmd_len
         return resp;
     }
 
-    if (resp_len > sizeof(resp.resp_buffer)) {
+    if (resp_len > (int)sizeof(resp.resp_buffer)) {
         resp.err = -11;
         snprintf(resp.err_msg, sizeof(resp.err_msg),
-                 "Response can't be longer than the resp_buffer (%d)", sizeof(resp.err_msg));
+                 "Response can't be longer than the resp_buffer (%d)", (int)sizeof(resp.resp_buffer));
 
         return resp;
     }
@@ -1440,7 +1457,7 @@ struct zmk_mouse_ps2_send_cmd_resp zmk_mouse_ps2_send_cmd(char *cmd, int cmd_len
         resp.err = zmk_mouse_ps2_activity_reporting_disable();
         if (resp.err) {
             snprintf(resp.err_msg, sizeof(resp.err_msg), "Could not disable data reporting (%d)",
-                     err);
+                     resp.err);
         }
     }
 
@@ -1451,7 +1468,7 @@ struct zmk_mouse_ps2_send_cmd_resp zmk_mouse_ps2_send_cmd(char *cmd, int cmd_len
             resp.err = ps2_write(ps2_device, cmd[i]);
             if (resp.err) {
                 snprintf(resp.err_msg, sizeof(resp.err_msg), "Could not send cmd byte %d/%d (%d)",
-                         i + 1, cmd_bytes, err);
+                         i + 1, cmd_bytes, resp.err);
                 break;
             }
         }
@@ -1461,7 +1478,7 @@ struct zmk_mouse_ps2_send_cmd_resp zmk_mouse_ps2_send_cmd(char *cmd, int cmd_len
         LOG_DBG("Sending arg...");
         resp.err = ps2_write(ps2_device, *arg);
         if (resp.err) {
-            snprintf(resp.err_msg, sizeof(resp.err_msg), "Could not send arg (%d)", err);
+            snprintf(resp.err_msg, sizeof(resp.err_msg), "Could not send arg (%d)", resp.err);
         }
     }
 
@@ -1471,7 +1488,8 @@ struct zmk_mouse_ps2_send_cmd_resp zmk_mouse_ps2_send_cmd(char *cmd, int cmd_len
             resp.err = ps2_read(ps2_device, &resp.resp_buffer[i]);
             if (resp.err) {
                 snprintf(resp.err_msg, sizeof(resp.err_msg),
-                         "Could not read response cmd byte %d/%d (%d)", i + 1, resp_len, err);
+                         "Could not read response cmd byte %d/%d (%d)", i + 1, resp_len,
+                         resp.err);
                 break;
             }
         }
@@ -1617,8 +1635,12 @@ int zmk_mouse_ps2_reset(const struct device *ps2_device) {
 int zmk_mouse_ps2_set_sampling_rate(uint8_t sampling_rate) {
     struct zmk_mouse_ps2_data *data = &zmk_mouse_ps2_data;
 
+    /* ARRAY_SIZE, not sizeof: sizeof(allowed_sampling_rates) is the size in
+     * bytes (7 * sizeof(int)), so the lookup below used to scan 28 integers
+     * out of a 7-element array - an out-of-bounds read that could return a
+     * bogus index. */
     int rate_idx = zmk_mouse_ps2_array_get_elem_index(sampling_rate, allowed_sampling_rates,
-                                                      sizeof(allowed_sampling_rates));
+                                                      ARRAY_SIZE(allowed_sampling_rates));
     if (rate_idx == -1) {
         LOG_ERR("Requested to set illegal sampling rate: %d", sampling_rate);
         return -1;
@@ -2423,6 +2445,17 @@ static void zmk_mouse_ps2_init_thread(int dev_ptr, int unused) {
 
     data->dev = INT_TO_POINTER(dev_ptr);
 
+    /* Initialise the packet timeout work BEFORE the parser can be reached.
+     *
+     * zmk_mouse_ps2_activity_callback() cancels and re-arms this delayable on
+     * every byte, and the callback becomes reachable as soon as ps2_config()
+     * below arms it - not at the point where it used to be initialised, near
+     * the end of this function. Calling k_work_schedule() on a delayable whose
+     * handler has never been set stores a null function pointer, so a packet
+     * that arrived in that window and then timed out called NULL from the
+     * system work queue. */
+    k_work_init_delayable(&data->packet_buffer_timeout, zmk_mouse_ps2_activity_packet_timout);
+
     const struct zmk_mouse_ps2_config *config = data->dev->config;
 
     /* Assert VCC before doing anything else.
@@ -2456,10 +2489,13 @@ static void zmk_mouse_ps2_init_thread(int dev_ptr, int unused) {
     if (config->sampling_rate != MOUSE_PS2_CMD_SET_SAMPLING_RATE_DEFAULT) {
 
         LOG_INF("Setting sample rate to %d...", config->sampling_rate);
-        zmk_mouse_ps2_set_sampling_rate(config->sampling_rate);
+        /* Assign the result: `err` still held the return value of
+         * init_wait_for_mouse() (0, since we returned above otherwise), so the
+         * original `if (err)` could never fire and a failed rate change was
+         * silently ignored. */
+        err = zmk_mouse_ps2_set_sampling_rate(config->sampling_rate);
         if (err) {
             LOG_ERR("Could not set sampling rate to %d: %d", config->sampling_rate, err);
-            return;
         }
     }
 
@@ -2504,8 +2540,6 @@ static void zmk_mouse_ps2_init_thread(int dev_ptr, int unused) {
     } else {
         LOG_DBG("Successfully activated ps2 callback");
     }
-
-    k_work_init_delayable(&data->packet_buffer_timeout, zmk_mouse_ps2_activity_packet_timout);
 
     return;
 }
@@ -2631,13 +2665,20 @@ int zmk_mouse_ps2_init_wait_for_mouse(const struct device *dev) {
 
 /*
  * ------------------------------------------------------------------
- * Idle / Active Power Control
+ * Idle / Active Power Control and VCC power-cycling
  * ------------------------------------------------------------------
  *
- * When CONFIG_ZMK_INPUT_MOUSE_PS2_IDLE_POWER_SAVING is enabled, a small
- * "idle-pm" glue module subscribes to ZMK activity state changes and
- * calls zmk_mouse_ps2_power_down() / zmk_mouse_ps2_power_up() from a
- * work queue. Both functions are no-ops if the feature is disabled.
+ * Two independent users share the primitives below:
+ *
+ *   1. Optional idle handling. Only compiled when the user picks
+ *      CONFIG_ZMK_INPUT_MOUSE_PS2_IDLE_SUSPEND or the legacy
+ *      CONFIG_ZMK_INPUT_MOUSE_PS2_IDLE_POWER_SAVING. With the default
+ *      (ZMK_INPUT_MOUSE_PS2_IDLE_OFF) the glue module is not even built,
+ *      so nothing here is reachable from an activity-state change.
+ *
+ *   2. MS_TP_RESET, which always wants a real power cycle regardless of
+ *      the idle configuration. That is why suspend/resume and
+ *      power_down/power_up are compiled unconditionally.
  *
  * The sequence was designed to survive the following failure modes
  * observed on nice!nano v2 + TrackPoint:
@@ -2751,8 +2792,6 @@ static void zmk_mouse_ps2_vcc_set(bool powered) {
             config->vcc_gpio_port_num, config->vcc_gpio.pin);
 }
 
-#if IS_ENABLED(CONFIG_ZMK_INPUT_MOUSE_PS2_IDLE_POWER_SAVING)
-
 /*
  * Parks the SCL / SDA pins in a configuration that does not back-power
  * the (now-unpowered) TrackPoint via its ESD clamp diodes.
@@ -2768,13 +2807,29 @@ static void zmk_mouse_ps2_vcc_set(bool powered) {
  *   is released.
  */
 static void zmk_mouse_ps2_transport_suspend(void) {
+    struct zmk_mouse_ps2_data *data = &zmk_mouse_ps2_data;
     const struct zmk_mouse_ps2_config *config = &zmk_mouse_ps2_config;
     const struct device *ps2_dev = config->ps2_device;
     int err;
 
+    /* Idempotent: a user reset can arrive while idle handling already parked
+     * the bus. Re-running the sequence would push 0xF5 at a device whose RX
+     * path is about to be reconnected anyway and just burn the write timeout,
+     * so leave the pins alone and let the caller carry on with its own work. */
+    if (data->transport_parked) {
+        return;
+    }
+
     /* 1. Stop the TP from reporting (no-op if already disabled, but also
      *    calls ps2_disable_callback which clears the queue). */
     zmk_mouse_ps2_activity_reporting_disable();
+
+    /* 1b. Detach the parser unconditionally. If activity_reporting_on had
+     *     drifted out of sync with the device (e.g. an earlier 0xF4 was lost),
+     *     step 1 returned early and left the callback armed - and parked pins
+     *     plus an armed parser means the next stray edge is parsed as a
+     *     packet. Errors are ignored: "already disabled" is the common case. */
+    (void)ps2_disable_callback(ps2_dev);
 
     /* 2. Reach into the PS/2 UART driver's config to get the underlying
      *    UART device + SCL GPIO. We resolve these via the phandle chain
@@ -2834,6 +2889,8 @@ static void zmk_mouse_ps2_transport_suspend(void) {
             LOG_WRN("SCL low returned %d", err);
         }
     }
+
+    data->transport_parked = true;
 }
 
 /*
@@ -2842,7 +2899,14 @@ static void zmk_mouse_ps2_transport_suspend(void) {
  * ready to talk, but we still need to re-run POR + re-init TP.
  */
 static void zmk_mouse_ps2_transport_resume(void) {
+    struct zmk_mouse_ps2_data *data = &zmk_mouse_ps2_data;
     int err;
+
+    /* Paired with the guard in transport_suspend(): resuming a bus that was
+     * never parked would re-run pinctrl/power-domain actions on a live UART. */
+    if (!data->transport_parked) {
+        return;
+    }
 
 #if DT_NODE_EXISTS(MOUSE_PS2_UART_NODE) && DT_NODE_HAS_STATUS(MOUSE_PS2_UART_NODE, okay)
     const struct device *uart_dev = DEVICE_DT_GET(MOUSE_PS2_UART_NODE);
@@ -2876,6 +2940,8 @@ static void zmk_mouse_ps2_transport_resume(void) {
     if (uart_dev != NULL) {
         uart_irq_rx_enable(uart_dev);
     }
+
+    data->transport_parked = false;
 }
 
 int zmk_mouse_ps2_power_down(void) {
@@ -2906,43 +2972,57 @@ int zmk_mouse_ps2_power_down(void) {
 
 int zmk_mouse_ps2_power_up(void) {
     struct zmk_mouse_ps2_data *data = &zmk_mouse_ps2_data;
+    const struct zmk_mouse_ps2_config *config = &zmk_mouse_ps2_config;
+    int err;
 
     LOG_INF("TrackPoint power-up: leaving idle");
 
-    /* 1. Restore power. */
+    /* 1. Restore power, then bring the transport back so the self-test bytes
+     *    that follow VCC have somewhere to land. */
     zmk_mouse_ps2_vcc_set(true);
-    k_sleep(K_MSEC(CONFIG_ZMK_INPUT_MOUSE_PS2_IDLE_POWER_SAVING_WAKE_DELAY_MS));
-
-    /* 2. Bring the PS/2 transport back online. */
     zmk_mouse_ps2_transport_resume();
 
-    /* 3. Run the 600ms POR sequence (no-op if rst-gpios unset). */
-    zmk_mouse_ps2_init_power_on_reset();
+    if (config->vcc_gpio.port != NULL) {
+        /* 2a. The device is running its own power-on reset right now. Wait it
+         *     out instead of pulsing RST on top of it: overlapping a second
+         *     reset onto an unfinished self test is what latches a biased
+         *     Z-force baseline, and a biased baseline is exactly the post-wake
+         *     one-way drift this mode used to exhibit. */
+        k_sleep(K_MSEC(CONFIG_ZMK_INPUT_MOUSE_PS2_VCC_ON_QUAL_SETTLE_MS));
 
-    /* 4. Re-detect the device (consumes 0xAA / 0x00 self-test bytes). */
-    int err = zmk_mouse_ps2_init_wait_for_mouse(data->dev);
+        /* 3a. Consume the self-test bytes. Deliberately NOT
+         *     init_wait_for_mouse(): that one answers an unexpected byte with
+         *     0xFF, which would reset a device that may still be mid-interview. */
+        err = zmk_mouse_ps2_power_cycle_handshake(data->dev);
+    } else {
+        /* 2b. No switchable rail, so power was never actually removed and the
+         *     device never restarted on its own: the RST line is the only way
+         *     back. Keep the more persistent handshake here, since an RST that
+         *     did not take is worth one retry. */
+        zmk_mouse_ps2_init_power_on_reset();
+        k_sleep(K_MSEC(CONFIG_ZMK_INPUT_MOUSE_PS2_POST_POR_SETTLE_MS));
+        err = zmk_mouse_ps2_init_wait_for_mouse(data->dev);
+    }
+
     if (err) {
-        LOG_ERR("TrackPoint did not respond after wake; giving up this cycle");
+        LOG_ERR("TrackPoint did not respond after wake; reporting left off");
+        data->activity_reporting_on = false;
         return -EIO;
     }
 
-    /* 5. Let the TP settle after POR. The Z-force sensor needs a brief
+    /* 4. Let the TP settle after POR. The Z-force sensor needs a brief
      *    period with no mechanical disturbance to establish a stable
-     *    baseline. We do NOT send 0xFF here — a second reset would
-     *    re-trigger calibration and can latch a biased baseline if
-     *    there's any residual vibration or finger contact.
-     *
-     *    Reporting is still off at this point, so the TrackPoint's internal
-     *    drift correction converges without anything reaching the host. That
-     *    makes this the one place where drift can be removed rather than
-     *    filtered — but every millisecond here is added wake latency, so the
-     *    default stays short and the deadzone does the bulk of the work. See
-     *    ZMK_INPUT_MOUSE_PS2_POST_POR_SETTLE_MS. */
+     *    baseline. Reporting is still off at this point, so the TrackPoint's
+     *    internal drift correction converges without anything reaching the
+     *    host. That makes this the one place where drift can be removed rather
+     *    than filtered — but every millisecond here is added wake latency, so
+     *    the default stays short and the deadzone does the bulk of the work.
+     *    See ZMK_INPUT_MOUSE_PS2_POST_POR_SETTLE_MS. */
     k_sleep(K_MSEC(CONFIG_ZMK_INPUT_MOUSE_PS2_POST_POR_SETTLE_MS));
 
-    /* 6. Hard-reset the parser state and open the drift-suppression window.
+    /* 5. Hard-reset the parser state and open the drift-suppression window.
      *    ⚠️ CRITICAL: This MUST be done BEFORE releasing any mouse buttons
-     *    (step 7), because input_report_key() may trigger internal processing
+     *    (step 6), because input_report_key() may trigger internal processing
      *    that reads wake_up_packets_to_discard or packet_buffer.
      *
      *    The discard count is deliberately small now. It exists to swallow
@@ -2958,18 +3038,18 @@ int zmk_mouse_ps2_power_up(void) {
     zmk_mouse_ps2_request_wake_up_discard(10);
     zmk_mouse_ps2_start_wake_deadzone();
 
-    /* 7. Release any mouse buttons that may be stuck in the pressed
+    /* 6. Release any mouse buttons that may be stuck in the pressed
      *    state. This prevents drift caused by the parser thinking a
      *    button is still held (e.g., from garbage bytes before sleep
      *    or interrupted packet sequences).
-     *    ⚠️ This is done AFTER parser reset (step 6) to ensure
+     *    ⚠️ This is done AFTER parser reset (step 5) to ensure
      *    wake_up_packets_to_discard is already set. */
     zmk_mouse_ps2_release_all_buttons();
 
-    /* 8. Reapply user configuration that lives in TP RAM. */
+    /* 7. Reapply user configuration that lives in TP RAM. */
     zmk_mouse_ps2_apply_tp_settings_impl(true);
 
-    /* 9. Turn reporting back on. */
+    /* 8. Turn reporting back on. */
     err = zmk_mouse_ps2_activity_reporting_enable();
     if (err) {
         LOG_ERR("Could not re-enable reporting after wake: %d", err);
@@ -2979,23 +3059,308 @@ int zmk_mouse_ps2_power_up(void) {
     return 0;
 }
 
-#else  /* !CONFIG_ZMK_INPUT_MOUSE_PS2_IDLE_POWER_SAVING */
+/*
+ * ------------------------------------------------------------------
+ * Idle handling entry points (called by the idle-PM glue module)
+ * ------------------------------------------------------------------
+ *
+ * Kept in one place so the glue module never has to know which idle mode the
+ * user picked. With ZMK_INPUT_MOUSE_PS2_IDLE_OFF neither branch compiles a
+ * body that touches the hardware, and the glue module is not built at all.
+ */
+int zmk_mouse_ps2_idle_enter(void) {
+#if IS_ENABLED(CONFIG_ZMK_INPUT_MOUSE_PS2_IDLE_SUSPEND)
+    return zmk_mouse_ps2_suspend_transport();
+#elif IS_ENABLED(CONFIG_ZMK_INPUT_MOUSE_PS2_IDLE_POWER_SAVING)
+    return zmk_mouse_ps2_power_down();
+#else
+    return 0;
+#endif
+}
 
-int zmk_mouse_ps2_power_down(void) { return 0; }
-int zmk_mouse_ps2_power_up(void) { return 0; }
+int zmk_mouse_ps2_idle_exit(void) {
+#if IS_ENABLED(CONFIG_ZMK_INPUT_MOUSE_PS2_IDLE_SUSPEND)
+    return zmk_mouse_ps2_resume_transport();
+#elif IS_ENABLED(CONFIG_ZMK_INPUT_MOUSE_PS2_IDLE_POWER_SAVING)
+    return zmk_mouse_ps2_power_up();
+#else
+    return 0;
+#endif
+}
 
-#endif /* CONFIG_ZMK_INPUT_MOUSE_PS2_IDLE_POWER_SAVING */
+/*
+ * Transport-only suspend: stops reporting and parks SCL/SDA, but leaves the
+ * VCC rail up. The TrackPoint keeps its settings and its strain-gauge zero
+ * baseline in RAM, so coming back needs nothing more than 0xF4.
+ *
+ * This is the drift-free idle mode: no power-on reset means no recalibration,
+ * which is the whole point - drift after wake is caused by calibrating with
+ * the stick under load, not by the device having been idle.
+ */
+int zmk_mouse_ps2_suspend_transport(void) {
+    struct zmk_mouse_ps2_data *data = &zmk_mouse_ps2_data;
+
+    if (data->transport_parked) {
+        return 0;
+    }
+
+    LOG_INF("TrackPoint idle: stopping reporting (VCC retained)");
+
+    zmk_mouse_ps2_transport_suspend();
+
+    /* Nothing can arrive on a parked bus, so this is the one safe moment to
+     * hard-reset parser state. The discard floor is cleared here for the same
+     * reason it is cleared in power_down(). */
+    zmk_mouse_ps2_activity_reset_packet_buffer();
+    data->activity_reporting_on = false;
+    data->wake_up_packets_to_discard = 0;
+
+    return 0;
+}
+
+int zmk_mouse_ps2_resume_transport(void) {
+    struct zmk_mouse_ps2_data *data = &zmk_mouse_ps2_data;
+    int err;
+
+    if (!data->transport_parked) {
+        return 0;
+    }
+
+    LOG_INF("TrackPoint idle: resuming reporting (no POR)");
+
+    zmk_mouse_ps2_transport_resume();
+
+    /* Deliberately no start_wake_deadzone() here. No POR happened, so there is
+     * no recalibration offset to mask; the only stale data is whatever the
+     * device buffered while the bus was parked, which the discard counter
+     * covers. Opening the 1.5s deadzone on every idle wake would eat the first
+     * deliberate movement instead. */
+    zmk_mouse_ps2_activity_reset_packet_buffer();
+    zmk_mouse_ps2_activity_reset_prev_packet();
+    zmk_mouse_ps2_request_wake_up_discard(5);
+
+    /* Retry a few times before declaring failure.
+     *
+     * A single lost 0xF4 leaves the device silent while the bus and the keys
+     * keep working, and the idle glue has no state change left to react to
+     * while the board stays active - so the pointer would stay dead. Each
+     * attempt is cheap and activity_reporting_enable() is idempotent. */
+    for (int attempt = 0; attempt < 3; attempt++) {
+        err = zmk_mouse_ps2_activity_reporting_enable();
+        if (err == 0) {
+            /* enable() raises the discard window to its generic 20-packet
+             * default. That is right for a power-on, where the device really
+             * does dribble garbage, but here it would swallow ~200ms of the
+             * first movement after an otherwise instant resume - exactly the
+             * "pointer feels dead for a moment after it wakes" complaint this
+             * mode exists to avoid. Only the packets the device buffered while
+             * F5 was in effect need dropping. */
+            data->wake_up_packets_to_discard = 5;
+            return 0;
+        }
+
+        LOG_WRN("Could not re-enable reporting after idle (attempt %d): %d", attempt + 1, err);
+        k_sleep(K_MSEC(50));
+    }
+
+    /* Leave the flag false so the next enable attempt really talks to the
+     * device instead of short-circuiting on a stale "already on". */
+    data->activity_reporting_on = false;
+    LOG_ERR("Could not re-enable reporting after idle: %d", err);
+
+    return err;
+}
 
 /* ============================================================================
- * Full device reset (MS_TP_RESET) - ported from 0.1
+ * VCC power-cycle and full device reset (MS_TP_RESET)
  *
- * Callable from any context (key behavior, work queue). Performs a complete
- * VCC power cycle + POR + re-init, equivalent to physically unplugging the
- * keyboard and plugging it back in.
+ * Callable from any context: the key behavior only submits the work item, the
+ * sequence itself runs on the driver's dedicated PS/2 maintenance queue, so it
+ * never blocks keyboard input.
  *
- * Works regardless of whether IDLE_POWER_SAVING is enabled:
- * - If enabled: uses the existing power_down/power_up infrastructure.
- * - If disabled: does a minimal reset (disable reporting -> POR -> re-init).
+ * This is a real power cycle, not a software reset: VCC is cut long enough for
+ * the rail to reach 0V, which is the only thing that clears a TrackPoint's
+ * latched Z-force baseline. An RST pulse alone cannot - several TP modules do
+ * not even expose a functional reset line - which is why the old RST-only path
+ * "worked sometimes" and needed a physical unplug the rest of the time.
+ * ============================================================================ */
+
+/*
+ * Consumes the self-test bytes the TrackPoint emits after a power-on.
+ *
+ * Deliberately stricter than zmk_mouse_ps2_init_wait_for_mouse(): that one
+ * answers an unexpected byte with 0xFF, which on a device that is still
+ * mid-interview starts a second reset on top of the first and leaves the byte
+ * stream misaligned. Here an unexpected byte is only discarded, and the
+ * attempts are bounded so a genuinely dead device fails in a few seconds
+ * instead of blocking the maintenance queue for the better part of a minute.
+ */
+static int zmk_mouse_ps2_power_cycle_handshake(const struct device *dev) {
+    const struct zmk_mouse_ps2_config *config = dev->config;
+    uint8_t read_val;
+    bool got_self_test = false;
+
+    /* 3 timeouts (~2s each) and at most 8 stale bytes. */
+    for (int timeouts = 0, stale = 0; timeouts < 3 && stale < 8;) {
+        if (ps2_read(config->ps2_device, &read_val)) {
+            timeouts++;
+            continue;
+        }
+        if (read_val == MOUSE_PS2_RESP_SELF_TEST_PASS) {
+            got_self_test = true;
+            break;
+        }
+        /* Either a leftover byte from before the rail collapsed, or the 0x00
+         * that trails 0xAA. Both are noise here - never answer them. */
+        LOG_DBG("Power-cycle: discarding 0x%02x while awaiting self-test", read_val);
+        stale++;
+    }
+
+    if (!got_self_test) {
+        LOG_ERR("Power-cycle: no PS/2 self-test byte after POR");
+        return -EIO;
+    }
+
+    LOG_INF("Power-cycle: device passed self-test");
+
+    /* Device id follows. A TrackPoint answers 0x00, a wheel mouse 0x03/0x04.
+     * Anything unexpected is logged but not fatal: the point of a user reset is
+     * to get a working pointer back, not to re-run device identification. */
+    if (ps2_read(config->ps2_device, &read_val) == 0) {
+        LOG_INF("Power-cycle: device id 0x%02x", read_val);
+    } else {
+        LOG_WRN("Power-cycle: no device id after self-test");
+    }
+
+    return 0;
+}
+
+/*
+ * The one place that brings the device back from a power-on. Shared by
+ * MS_TP_RESET and, when the legacy idle mode is selected, by idle wake.
+ * Leaves reporting enabled on success and off on failure, and never leaves its
+ * own bookkeeping claiming reporting is on when it is not.
+ */
+static int zmk_mouse_ps2_power_cycle(const char *reason) {
+    struct zmk_mouse_ps2_data *data = &zmk_mouse_ps2_data;
+    const struct zmk_mouse_ps2_config *config = &zmk_mouse_ps2_config;
+    int err;
+
+    LOG_INF("TrackPoint power-cycle (%s)", reason);
+
+    /* Release held buttons before the device disappears: otherwise the host
+     * stays in a drag/select state and we can no longer send the release. */
+    zmk_mouse_ps2_release_all_buttons();
+
+    if (config->vcc_gpio.port == NULL) {
+        /* No switchable rail on this board. Fall back to the RST-only reset:
+         * it restarts the device logic, but cannot clear a latched analog
+         * baseline, so drift may survive. Better than doing nothing. */
+        LOG_WRN("No vcc-gpios on this board; falling back to RST-only reset");
+
+        /* The request can arrive while idle handling has the bus parked; no-op
+         * when it is already live. */
+        zmk_mouse_ps2_transport_resume();
+
+        zmk_mouse_ps2_activity_reporting_disable();
+        zmk_mouse_ps2_init_power_on_reset();
+        k_sleep(K_MSEC(CONFIG_ZMK_INPUT_MOUSE_PS2_POST_POR_SETTLE_MS));
+
+        /* Use the strict handshake rather than init_wait_for_mouse(): the
+         * latter answers any unexpected byte with 0xFF, which starts a second
+         * reset on top of the one we just issued and can leave the byte stream
+         * misaligned (pointer dead). It also sleeps 5s between some attempts,
+         * which would block this maintenance queue - and every following reset
+         * press - for up to ~45s. */
+        err = zmk_mouse_ps2_power_cycle_handshake(data->dev);
+        if (err) {
+            LOG_ERR("RST-only reset: device did not respond; reporting left off");
+            data->activity_reporting_on = false;
+            return -EIO;
+        }
+    } else {
+        /* 1. Stop reporting and park SDA/SCL BEFORE removing power. Otherwise
+         *    the TrackPoint keeps clocking bytes into a live UART while its
+         *    rail collapses, and the MCU pins can back-feed it through the ESD
+         *    clamps - both prevent a real power-off. */
+        zmk_mouse_ps2_transport_suspend();
+        data->activity_reporting_on = false;
+        data->wake_up_packets_to_discard = 0;
+
+        /* 2. Cut VCC and hold it down long enough for the rail to actually
+         *    reach 0V. This is the step the old software-only path lacked: a
+         *    reset that never drops the supply cannot clear the Z-force zero
+         *    baseline, which is what shows up as constant one-way drift. */
+        zmk_mouse_ps2_vcc_set(false);
+        k_sleep(K_MSEC(CONFIG_ZMK_INPUT_MOUSE_PS2_VCC_OFF_DISCHARGE_MS));
+
+        /* 3. Restore power, then bring the transport back so the self-test
+         *    bytes that follow VCC have somewhere to land. */
+        zmk_mouse_ps2_vcc_set(true);
+        zmk_mouse_ps2_transport_resume();
+
+        /* 4. Wait out the device's own power-on reset. We do NOT pulse RST
+         *    afterwards: the power-on already ran the diagnostic, and a second
+         *    reset landing on a device that has just finished its own is the
+         *    documented way to latch a biased baseline. One reset, allowed to
+         *    finish. RST is still available as the fallback when the board has
+         *    no vcc-gpios, above. */
+        k_sleep(K_MSEC(CONFIG_ZMK_INPUT_MOUSE_PS2_VCC_ON_QUAL_SETTLE_MS));
+
+        err = zmk_mouse_ps2_power_cycle_handshake(data->dev);
+        if (err) {
+            LOG_ERR("TrackPoint did not come back after the power-cycle; "
+                    "reporting left off so the next &mms retries from a clean state");
+            data->activity_reporting_on = false;
+            return err;
+        }
+    }
+
+    /* 5. Let internal drift correction converge while nothing reaches the
+     *    host. Every millisecond here is wake latency, hence the short
+     *    default; ZMK_INPUT_MOUSE_PS2_WAKE_DEADZONE_MS covers the rest. */
+    k_sleep(K_MSEC(CONFIG_ZMK_INPUT_MOUSE_PS2_POST_POR_SETTLE_MS));
+
+    /* 6. Reset parser state and open the drift window BEFORE any input is
+     *    reported, so the first packet cannot be interpreted against stale
+     *    buffer contents. */
+    zmk_mouse_ps2_activity_reset_packet_buffer();
+    zmk_mouse_ps2_activity_reset_prev_packet();
+    zmk_mouse_ps2_request_wake_up_discard(10);
+    zmk_mouse_ps2_start_wake_deadzone();
+
+    /* 7. Settings live in TP RAM and were just lost with the rail. Push the
+     *    live runtime values (not the DTS defaults) back, so a user who tuned
+     *    sensitivity with &mms keeps that tuning across a reset. */
+    zmk_mouse_ps2_apply_tp_settings_impl(true);
+
+    /* 8. Replay the scroll packet-mode handshake if the board asked for it.
+     *    It is a sampling-rate sequence, not a setting, so it does not survive
+     *    the power cycle and must run before reporting is re-enabled. */
+    if (config->scroll_mode) {
+        zmk_mouse_ps2_set_packet_mode(MOUSE_PS2_PACKET_MODE_SCROLL);
+    }
+
+    /* 9. Turn reporting back on. */
+    err = zmk_mouse_ps2_activity_reporting_enable();
+    if (err) {
+        LOG_ERR("Could not re-enable reporting after power-cycle: %d", err);
+        return err;
+    }
+
+    LOG_INF("TrackPoint power-cycle complete");
+    return 0;
+}
+
+/* ============================================================================
+ * Full device reset (MS_TP_RESET) - user-facing entry point
+ *
+ * A thin wrapper around zmk_mouse_ps2_power_cycle(): identical behaviour on
+ * every board and in every idle configuration, and it is a genuine VCC
+ * power-cycle whenever the devicetree exposes vcc-gpios. The previous version
+ * silently degraded to an RST-only pulse unless the optional idle power-saving
+ * feature happened to be compiled in, which is why the same key reported
+ * "sometimes fixes it, sometimes needs an unplug".
  * ============================================================================ */
 static void zmk_mouse_ps2_reset_device_work_cb(struct k_work *work);
 static K_WORK_DEFINE(zmk_mouse_ps2_reset_device_work, zmk_mouse_ps2_reset_device_work_cb);
@@ -3005,61 +3370,22 @@ static void zmk_mouse_ps2_reset_device_work_cb(struct k_work *work) {
 
     LOG_INF("TrackPoint full reset triggered by user");
 
-    /* CRITICAL: Release any mouse buttons that may be "stuck" in the
-     * pressed state due to garbage bytes being interpreted as button
-     * presses during a desync event. If we don't do this, the host
-     * computer will remain in a drag/select state even after the TP
-     * is reset, because it never received the button release event. */
-    zmk_mouse_ps2_release_all_buttons();
-
-#if IS_ENABLED(CONFIG_ZMK_INPUT_MOUSE_PS2_IDLE_POWER_SAVING)
-    /* Use the full VCC power cycle path */
-    zmk_mouse_ps2_power_down();
-    k_sleep(K_MSEC(200)); /* Let TP caps discharge */
-    zmk_mouse_ps2_power_up();
-#else
-    /* Reset via the RST pin only, mirroring the ordering power_up() uses.
-     *
-     * Exactly ONE reset mechanism runs here, never two. The 0xFF self test
-     * that the IBM spec times at 600ms must be allowed to finish: overlapping
-     * a second reset onto an unfinished one leaves the byte stream misaligned
-     * and the pointer dead until the MCU restarts. Doing one reset and letting
-     * it finish is what makes this work. */
-    zmk_mouse_ps2_activity_reporting_disable();
-
-    /* Holds RST for POWER_ON_RESET_TIME (600ms), then releases it. */
-    zmk_mouse_ps2_init_power_on_reset();
-
-    /* Let the self test that POR just started actually complete before
-     * reading, the same settle the wake path takes. */
-    k_sleep(K_MSEC(CONFIG_ZMK_INPUT_MOUSE_PS2_POST_POR_SETTLE_MS));
-
-    /* Re-detect device (consumes the 0xAA / 0x00 the POR produced) */
-    int err = zmk_mouse_ps2_init_wait_for_mouse(zmk_mouse_ps2_data.dev);
+    /* Report the real outcome: the previous version logged "complete"
+     * unconditionally, so a power cycle that never got a self-test byte back
+     * (pointer still dead) looked like a success in the log. */
+    int err = zmk_mouse_ps2_power_cycle("user reset");
     if (err) {
-        LOG_ERR("TP reset: device did not respond");
+        LOG_ERR("TrackPoint full reset failed: %d; press again to retry", err);
+    } else {
+        LOG_INF("TrackPoint full reset complete");
     }
-
-    /* Clear parser state. This path also ran a POR, so the TrackPoint will
-     * have recalibrated and needs the same drift handling as the wake path. */
-    zmk_mouse_ps2_activity_reset_packet_buffer();
-    zmk_mouse_ps2_activity_reset_prev_packet();
-    zmk_mouse_ps2_request_wake_up_discard(10);
-    zmk_mouse_ps2_start_wake_deadzone();
-
-    /* Re-apply settings */
-    zmk_mouse_ps2_apply_tp_settings_impl(true);
-
-    /* Re-enable reporting */
-    zmk_mouse_ps2_activity_reporting_enable();
-#endif
-
-    LOG_INF("TrackPoint full reset complete");
 }
 
 int zmk_mouse_ps2_reset_device(void) {
-    /* Runs the full VCC power-cycle + POR (~1s of blocking work). Route it to
-     * the dedicated queue so it never stalls keyboard input. */
+    /* The whole sequence blocks for roughly 1.2s (VCC-off hold + power-on
+     * settle + post-POR settle, plus the PS/2 traffic in between). Route it to
+     * the driver's dedicated maintenance queue so it never stalls keyboard
+     * input, and so a second press simply queues behind the first. */
     zmk_mouse_ps2_submit_work(&zmk_mouse_ps2_reset_device_work);
     return 0;
 }

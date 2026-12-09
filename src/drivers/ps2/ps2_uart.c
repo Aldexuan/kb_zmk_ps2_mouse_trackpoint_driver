@@ -767,7 +767,7 @@ int ps2_uart_write_byte_debug(uint8_t byte) {
 }
 
 int ps2_uart_write_byte(uint8_t byte) {
-    int err;
+    int err = -EIO;
 
     LOG_DBG("\n");
     LOG_DBG("Writing: 0x%x", byte);
@@ -813,6 +813,15 @@ int ps2_uart_write_byte_await_response(uint8_t byte) {
     err = ps2_uart_write_byte_blocking(byte);
     if (err) {
         return err;
+    }
+
+    /* Drain a completion that a previous transfer posted after its own waiter
+     * had already timed out. Without this, the next k_sem_take() below returns
+     * immediately with a response byte of 0x00 and the write is reported as
+     * acknowledged even though no ACK was ever received. Transfers are
+     * serialized by ps2_uart_write_mutex, so nobody else is waiting here. */
+    while (k_sem_take(&data->write_awaits_resp_sem, K_NO_WAIT) == 0) {
+        /* discard */
     }
 
     data->write_awaits_resp = true;
@@ -874,10 +883,19 @@ int ps2_uart_write_byte_blocking(uint8_t byte) {
         // timed out processing the interrupts and even the scl timeout
         // delayable wasn't called due to the delay.
         //
-        // So we abort the write and try again.
+        // The state machine is still mid-transfer at this point: the SCL edge
+        // interrupt is armed, the UART RX interrupt is off and cur_write_pos
+        // sits somewhere inside the byte. Simply returning left the driver in
+        // write mode forever - every following falling edge re-entered the SCL
+        // handler, the RX path never came back, and the only way out was a
+        // power cycle. finish() restores read mode and stops the edge
+        // interrupt; it is idempotent, so calling it here is safe even if the
+        // SCL timeout work fires at the same moment.
         LOG_ERR("Blocking write failed due to semaphore timeout for byte "
                 "0x%x: %d",
                 byte, err);
+
+        ps2_uart_write_finish(false, "blocking write timed out");
 
         return PS2_UART_E_WRITE_SEM_TIMEOUT;
     }
@@ -912,8 +930,22 @@ int ps2_uart_write_byte_start(uint8_t byte) {
     err = ps2_uart_set_mode_write();
     if (err != 0) {
         LOG_ERR("Could not configure driver for write mode: %d", err);
+
+        // The semaphore was already taken above (or the count was already
+        // zero). Give it back and restore read mode, otherwise the transport
+        // stays half-configured and every later write fails the same way.
+        data->cur_write_status = PS2_UART_WRITE_STATUS_FAILURE;
+        (void)ps2_uart_set_mode_read();
+        k_sem_give(&data->write_lock);
+
         return err;
     }
+
+    // Marks the transfer as in flight. ps2_uart_write_finish() uses this to
+    // stay idempotent: the SCL edge handler, the SCL timeout work and a
+    // blocking timeout can all reach it for the same byte, and only the first
+    // one may switch back to read mode and release the waiter.
+    data->cur_write_status = PS2_UART_WRITE_STATUS_ACTIVE;
 
     // Set the write byte so it can be used in
     // the downstream write function that is called
@@ -950,7 +982,13 @@ int ps2_uart_write_byte_start(uint8_t byte) {
     k_work_schedule_for_queue(&ps2_uart_work_queue, &data->write_scl_timout,
                               PS2_UART_TIMEOUT_WRITE_SCL_START);
 
-    k_mutex_unlock(&ps2_uart_write_mutex);
+    // NOTE: the write mutex is deliberately NOT released here. It is released
+    // by the caller (ps2_uart_write_byte) once the transfer has finished. The
+    // old code unlocked it here and unlocked it a second time in
+    // ps2_uart_write_finish() (from the GPIO ISR), which both opened the
+    // critical section while a byte was still being clocked out - letting two
+    // threads drive the same transfer - and unlocked a mutex owned by another
+    // thread. That is one of the ways the transport used to end up wedged.
 
     return 0;
 }
@@ -1075,21 +1113,46 @@ void ps2_uart_write_scl_interrupt_handler_async(const struct device *dev, struct
             LOG_WRN("Ack bit was invalid for write of 0x%x", data->cur_write_byte);
             ps2_uart_write_finish(true, "failed ack");
         }
-    } else {
-        LOG_ERR("UART unknown TX bit number: %d", data->cur_write_pos);
-    }
 
-    if (data->cur_write_pos < PS2_UART_POS_ACK) {
-        k_work_schedule_for_queue(&ps2_uart_work_queue, &data->write_scl_timout,
-                                  PS2_UART_TIMEOUT_WRITE_SCL);
+        // The transfer is complete. Do NOT advance cur_write_pos past the ack
+        // slot and do NOT reschedule the SCL timeout: doing so used to leave the
+        // position at 12, where every further clock edge fell into the "unknown
+        // TX bit" branch below, which only logged and never finished - an
+        // interrupt storm that never returned to read mode.
+        return;
+    } else {
+
+        // A clock edge arrived with no transfer in flight (position past the
+        // ack bit, or a stale position left over from an aborted write). Stop
+        // the edge interrupt first so this cannot repeat forever, then try to
+        // finish - finish() is idempotent, so this is a no-op when a transfer
+        // is still active.
+        ps2_uart_set_scl_callback_enabled(false);
+        ps2_uart_write_finish(false, "clock edge outside a transfer");
+        return;
     }
 
     data->cur_write_pos += 1;
+
+    if (data->cur_write_pos <= PS2_UART_POS_ACK) {
+        k_work_schedule_for_queue(&ps2_uart_work_queue, &data->write_scl_timout,
+                                  PS2_UART_TIMEOUT_WRITE_SCL);
+    }
 }
 
 void ps2_uart_write_finish(bool successful, char *descr) {
     struct ps2_uart_data *data = &ps2_uart_data;
     int err;
+
+    /* Idempotent by design. Three independent paths can finish the same byte:
+     * the SCL edge handler (GPIO ISR), the SCL timeout work, and the blocking
+     * waiter when its semaphore times out. Only the first one may switch the
+     * driver back to read mode and release the waiter; a second one used to
+     * give the semaphore a second time and call k_mutex_unlock() from the ISR
+     * on a mutex owned by another thread. */
+    if (data->cur_write_status != PS2_UART_WRITE_STATUS_ACTIVE) {
+        return;
+    }
 
     k_work_cancel_delayable(&data->write_scl_timout);
 
@@ -1102,20 +1165,23 @@ void ps2_uart_write_finish(bool successful, char *descr) {
         data->cur_write_status = PS2_UART_WRITE_STATUS_FAILURE;
     }
 
+    /* Always fall through to releasing the waiter. The old code returned early
+     * when read mode could not be restored, which left the caller blocked on
+     * the semaphore until its own timeout and kept the transport in write mode
+     * for every subsequent operation. */
     err = ps2_uart_set_mode_read();
     if (err != 0) {
         LOG_ERR("Could not configure driver for read mode: %d", err);
-        return;
+        data->cur_write_status = PS2_UART_WRITE_STATUS_FAILURE;
     }
 
     LOG_DBG("END WRITE: 0x%x\n", data->cur_write_byte);
 
     data->cur_write_byte = 0x0;
+    data->cur_write_pos = PS2_UART_POS_START;
 
     // Give the semaphore to allow write_byte_blocking to continue
     k_sem_give(&data->write_lock);
-
-    k_mutex_unlock(&ps2_uart_write_mutex);
 }
 
 /*

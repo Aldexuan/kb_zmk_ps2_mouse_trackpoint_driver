@@ -2417,6 +2417,7 @@ int zmk_mouse_ps2_settings_init() {
  */
 
 static void zmk_mouse_ps2_init_thread(int dev_ptr, int unused);
+static void zmk_mouse_ps2_rst_release(void);
 int zmk_mouse_ps2_init_power_on_reset();
 int zmk_mouse_ps2_init_wait_for_mouse(const struct device *dev);
 
@@ -2480,7 +2481,16 @@ static void zmk_mouse_ps2_init_thread(int dev_ptr, int unused) {
     /* Single power-on reset: applying VCC makes the TrackPoint run its own
      * 600ms ± 20% POR. Do NOT pulse RST on top of it — overlapping a second
      * reset onto an unfinished self-test is what latches a biased Z-force
-     * baseline, i.e. the post-wake one-way drift. Wait it out, then handshake. */
+     * baseline, i.e. the post-wake one-way drift.
+     *
+     * The RST line still has to be driven to its run level first: it is
+     * active-high, so on a cold boot the pin floats and (with the usual
+     * pull-up) holds the device in reset until something drives it low. That
+     * release used to be a side effect of init_power_on_reset()'s pulse; the
+     * single-POR path needs the release without the pulse. */
+    zmk_mouse_ps2_rst_release();
+
+    /* Wait out the TP's own POR, then handshake. */
     k_sleep(K_MSEC(CONFIG_ZMK_INPUT_MOUSE_PS2_VCC_ON_QUAL_SETTLE_MS));
 
     LOG_INF("Waiting for mouse to connect...");
@@ -2548,6 +2558,39 @@ static void zmk_mouse_ps2_init_thread(int dev_ptr, int unused) {
     }
 
     return;
+}
+
+/*
+ * Drive the optional RST line to its "run" level without pulsing it.
+ *
+ * On most TrackPoint modules the RST line is active-high: high holds the
+ * device in reset. On a cold boot the pin starts floating and — being
+ * active-high with an (internal or external) pull-up — reads high, so the
+ * device stays in reset until something drives it low. init_power_on_reset()
+ * used to achieve that release as a side effect of its pulse; the single-POR
+ * init path removed the pulse but still needs the release, otherwise the
+ * pointer is dead for the whole session. No-op on boards without a rst-gpios.
+ */
+static void zmk_mouse_ps2_rst_release(void) {
+    struct zmk_mouse_ps2_data *data = &zmk_mouse_ps2_data;
+    const struct zmk_mouse_ps2_config *config = &zmk_mouse_ps2_config;
+
+    if (config->rst_gpio.port == NULL) {
+        return;
+    }
+
+    if (data->rst_gpio.port == NULL) {
+        data->rst_gpio = config->rst_gpio;
+
+        /* Drop any user-provided flags so the configure call below uses a raw
+         * logic level: 0 = low = run (RST is active-high). */
+        data->rst_gpio.dt_flags = 0;
+    }
+
+    int err = gpio_pin_configure_dt(&data->rst_gpio, GPIO_OUTPUT_LOW);
+    if (err) {
+        LOG_ERR("Failed to release RST GPIO pin (err %d)", err);
+    }
 }
 
 // Power-On-Reset for trackpoints (and possibly other devices).

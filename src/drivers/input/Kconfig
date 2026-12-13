@@ -161,10 +161,9 @@ config ZMK_INPUT_MOUSE_PS2_IDLE_POWER_SAVING_WAKE_DELAY_MS
     int "Milliseconds to wait after VCC is asserted at driver init (ms)"
     default 200
     help
-      Deprecated: no longer used. The init thread now waits out the device's own
-      power-on reset with ZMK_INPUT_MOUSE_PS2_VCC_ON_QUAL_SETTLE_MS and no longer
-      pulses RST afterwards. Kept only so old .conf files that set this symbol
-      keep building without error.
+      Settle time after driving VCC high, before the init path runs the RST
+      reset sequence. Covers LDO startup and decoupling charge time so the
+      TrackPoint begins its power-on reset on a stable rail.
 
 config ZMK_INPUT_MOUSE_PS2_VCC_OFF_DISCHARGE_MS
     int "How long VCC is held off during a power-cycle (ms)"

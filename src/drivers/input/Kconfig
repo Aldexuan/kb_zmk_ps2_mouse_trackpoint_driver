@@ -161,20 +161,10 @@ config ZMK_INPUT_MOUSE_PS2_IDLE_POWER_SAVING_WAKE_DELAY_MS
     int "Milliseconds to wait after VCC is asserted at driver init (ms)"
     default 200
     help
-      Used by the driver's init thread only, which asserts VCC before running
-      Power-On-Reset. It is not gated on any idle option, because whether a
-      board has a switchable rail is a board property.
-
-      Extra settle time after driving VCC high, before the init path pulses RST.
-      The POR sequence itself already waits 600ms with RST asserted, so this only
-      covers LDO/cap charge time and — more importantly — gives the TP a fully
-      stable VCC rail before its internal Z-force zero calibration runs.
-      Shorter values (e.g. 50ms) can cause the calibration to latch a biased
-      baseline, which presents as the cursor continuously drifting after wake.
-
-      The MS_TP_RESET power-cycle path uses
-      ZMK_INPUT_MOUSE_PS2_VCC_ON_QUAL_SETTLE_MS instead, because it deliberately
-      does not pulse RST afterwards.
+      Deprecated: no longer used. The init thread now waits out the device's own
+      power-on reset with ZMK_INPUT_MOUSE_PS2_VCC_ON_QUAL_SETTLE_MS and no longer
+      pulses RST afterwards. Kept only so old .conf files that set this symbol
+      keep building without error.
 
 config ZMK_INPUT_MOUSE_PS2_VCC_OFF_DISCHARGE_MS
     int "How long VCC is held off during a power-cycle (ms)"

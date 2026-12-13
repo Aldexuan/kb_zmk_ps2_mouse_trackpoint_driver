@@ -21,6 +21,8 @@
 #include <zephyr/sys/util.h>
 
 #include <zmk/event_manager.h>
+#include <zmk/activity.h>
+#include <zmk/events/activity_state_changed.h>
 #include <zmk/events/position_state_changed.h>
 #include <zmk/keymap.h>
 
@@ -2464,7 +2466,8 @@ static void zmk_mouse_ps2_init_thread(int dev_ptr, int unused) {
      * be in a state that powers the TrackPoint, and there are two ways it is
      * not. On a true cold boot the pin is hi-Z, and on an nRF52 deep-sleep wake
      * (System OFF, which resumes by resetting the SoC and re-running init) the
-     * pin was explicitly driven inactive by power_down() on the way into sleep.
+     * pin was explicitly driven inactive by the deep-sleep listener on the way
+     * into sleep.
      * In both cases init_wait_for_mouse() below then talks to an unpowered
      * device, burns all MOUSE_PS2_INIT_ATTEMPTS and gives up permanently — the
      * pointer stays dead for the whole session while the keys and encoder,
@@ -2473,9 +2476,12 @@ static void zmk_mouse_ps2_init_thread(int dev_ptr, int unused) {
      *
      * No-op on boards without a vcc-gpios switch. */
     zmk_mouse_ps2_vcc_set(true);
-    k_sleep(K_MSEC(CONFIG_ZMK_INPUT_MOUSE_PS2_IDLE_POWER_SAVING_WAKE_DELAY_MS));
 
-    zmk_mouse_ps2_init_power_on_reset();
+    /* Single power-on reset: applying VCC makes the TrackPoint run its own
+     * 600ms ± 20% POR. Do NOT pulse RST on top of it — overlapping a second
+     * reset onto an unfinished self-test is what latches a biased Z-force
+     * baseline, i.e. the post-wake one-way drift. Wait it out, then handshake. */
+    k_sleep(K_MSEC(CONFIG_ZMK_INPUT_MOUSE_PS2_VCC_ON_QUAL_SETTLE_MS));
 
     LOG_INF("Waiting for mouse to connect...");
     err = zmk_mouse_ps2_init_wait_for_mouse(data->dev);
@@ -3316,6 +3322,20 @@ static int zmk_mouse_ps2_power_cycle(const char *reason) {
         }
     }
 
+    /* 4b. Re-identify the device. A power-cycle restarts the TrackPoint, but the
+     *     driver's is_trackpoint flag still reflects the pre-cycle state. Without
+     *     this, apply_tp_settings_impl() short-circuits on the stale
+     *     !is_trackpoint and none of the TP tunables are restored. Must run now,
+     *     while the callback is still off, so its ps2_read() responses land in
+     *     the read queue (see the parser re-attach in step 8b below). */
+    {
+        char device_descr[64] = "undetermined device";
+        zmk_mouse_ps2_tp_get_device_info(&data->is_trackpoint, &data->manufacturer_id,
+                                         &data->secondary_id, &data->rom_id, device_descr,
+                                         sizeof(device_descr));
+        LOG_INF("Power-cycle: connected device is a %s", device_descr);
+    }
+
     /* 5. Let internal drift correction converge while nothing reaches the
      *    host. Every millisecond here is wake latency, hence the short
      *    default; ZMK_INPUT_MOUSE_PS2_WAKE_DEADZONE_MS covers the rest. */
@@ -3339,6 +3359,25 @@ static int zmk_mouse_ps2_power_cycle(const char *reason) {
      *    the power cycle and must run before reporting is re-enabled. */
     if (config->scroll_mode) {
         zmk_mouse_ps2_set_packet_mode(MOUSE_PS2_PACKET_MODE_SCROLL);
+    }
+
+    /* 8b. Re-attach the parser. The MCU-side receive path is the half a plain
+     *     VCC power-cycle does NOT rebuild: the callback is still disabled from
+     *     transport_suspend(), so re-enabled reporting would have nothing to
+     *     deliver bytes to — the exact "TP dead until unplug" state this whole
+     *     path exists to avoid. Must come AFTER steps 4b/7/8 (their ps2_read
+     *     responses need the callback off) and BEFORE step 9 (which only calls
+     *     ps2_enable_callback and would arm a callback that was never set). */
+#if IS_ENABLED(CONFIG_ZMK_INPUT_MOUSE_PS2_ENABLE_PS2_RESEND_CALLBACK)
+    err = ps2_config(config->ps2_device, &zmk_mouse_ps2_activity_callback,
+                     &zmk_mouse_ps2_activity_resend_callback);
+#else
+    err = ps2_config(config->ps2_device, &zmk_mouse_ps2_activity_callback);
+#endif
+    if (err) {
+        LOG_ERR("Power-cycle: could not re-attach parser (%d); reporting left off", err);
+        data->activity_reporting_on = false;
+        return err;
     }
 
     /* 9. Turn reporting back on. */
@@ -3475,6 +3514,42 @@ static int zmk_mouse_ps2_mode_key_listener(const zmk_event_t *eh) {
 
 ZMK_LISTENER(zmk_mouse_ps2_mode_key_listener, zmk_mouse_ps2_mode_key_listener);
 ZMK_SUBSCRIPTION(zmk_mouse_ps2_mode_key_listener, zmk_position_state_changed);
+
+/* ============================================================================
+ * Deep-sleep power-off listener (replaces the deleted ext-power node)
+ * ============================================================================
+ * With the zmk,ext-power-generic node removed, this is the only thing that cuts
+ * the TrackPoint's VCC rail when the board enters deep sleep (System OFF). It
+ * does exactly what ext-power's PM suspend callback used to do — drive P0.10
+ * inactive — but is driven straight off ZMK's activity state machine, so it
+ * needs no external power node and no idle-mode option to be selected.
+ *
+ * Only SLEEP is handled, deliberately NOT IDLE: IDLE must keep the rail up
+ * (the idle power-saving option is off specifically to avoid the recalibration
+ * drift that comes with cycling power). The event is raised synchronously and
+ * sys_poweroff() follows immediately, so the pin is driven low inline here —
+ * no work queue, no 0xF5, no parking, no sleep: none of it would complete
+ * before the SoC powers down, and parking is pointless when every pin goes
+ * hi-Z a moment later anyway. On wake the SoC resets and the init thread runs
+ * the single-POR power-up path from scratch.
+ */
+#if IS_ENABLED(CONFIG_ZMK_SLEEP)
+static int zmk_mouse_ps2_sleep_listener(const zmk_event_t *eh) {
+    const struct zmk_activity_state_changed *ev = as_zmk_activity_state_changed(eh);
+    if (ev == NULL) {
+        return ZMK_EV_EVENT_BUBBLE;
+    }
+
+    if (ev->state == ZMK_ACTIVITY_SLEEP) {
+        zmk_mouse_ps2_vcc_set(false);
+    }
+
+    return ZMK_EV_EVENT_BUBBLE;
+}
+
+ZMK_LISTENER(mouse_ps2_sleep, zmk_mouse_ps2_sleep_listener);
+ZMK_SUBSCRIPTION(mouse_ps2_sleep, zmk_activity_state_changed);
+#endif /* IS_ENABLED(CONFIG_ZMK_SLEEP) */
 
 // Depends on the UART and PS2 init priorities, which are 55 and 45 by default
 #define ZMK_MOUSE_PS2_INIT_PRIORITY 90

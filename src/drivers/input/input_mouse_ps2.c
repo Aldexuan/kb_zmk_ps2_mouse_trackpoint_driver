@@ -2992,12 +2992,11 @@ int zmk_mouse_ps2_power_up(void) {
     zmk_mouse_ps2_transport_resume();
 
     if (config->vcc_gpio.port != NULL) {
-        /* 2a. The device is running its own power-on reset right now. Wait it
-         *     out instead of pulsing RST on top of it: overlapping a second
-         *     reset onto an unfinished self test is what latches a biased
-         *     Z-force baseline, and a biased baseline is exactly the post-wake
-         *     one-way drift this mode used to exhibit. */
-        k_sleep(K_MSEC(CONFIG_ZMK_INPUT_MOUSE_PS2_VCC_ON_QUAL_SETTLE_MS));
+        /* 2a. Run the RST pulse. On this board the TrackPoint does NOT come up
+         *     from a bare VCC power-on: it needs RST held high (reset) and then
+         *     dropped (release) before it runs its diagnostic and emits 0xAA.
+         *     This is the same pulse the init path uses. */
+        zmk_mouse_ps2_init_power_on_reset();
 
         /* 3a. Consume the self-test bytes. Deliberately NOT
          *     init_wait_for_mouse(): that one answers an unexpected byte with
@@ -3308,13 +3307,12 @@ static int zmk_mouse_ps2_power_cycle(const char *reason) {
         zmk_mouse_ps2_vcc_set(true);
         zmk_mouse_ps2_transport_resume();
 
-        /* 4. Wait out the device's own power-on reset. We do NOT pulse RST
-         *    afterwards: the power-on already ran the diagnostic, and a second
-         *    reset landing on a device that has just finished its own is the
-         *    documented way to latch a biased baseline. One reset, allowed to
-         *    finish. RST is still available as the fallback when the board has
-         *    no vcc-gpios, above. */
-        k_sleep(K_MSEC(CONFIG_ZMK_INPUT_MOUSE_PS2_VCC_ON_QUAL_SETTLE_MS));
+        /* 4. Run the RST pulse. On this board the TrackPoint does NOT come up
+         *    from a bare VCC power-on: it needs RST held high (reset) and then
+         *    dropped (release) before it runs its diagnostic and emits 0xAA.
+         *    This is the same pulse the init path and the no-vcc fallback use;
+         *    its internal 600ms hold also gives the rail time to stabilise. */
+        zmk_mouse_ps2_init_power_on_reset();
 
         err = zmk_mouse_ps2_power_cycle_handshake(data->dev);
         if (err) {

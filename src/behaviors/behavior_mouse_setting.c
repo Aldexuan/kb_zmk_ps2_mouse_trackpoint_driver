@@ -12,6 +12,7 @@
 #define INCREMENT_TP_VALUE6 5
 #define INCREMENT_TP_PTS_THRESHOLD 1
 #define INCREMENT_SCROLL_SPEED 5
+#define INCREMENT_SNIPE_DIVISOR 1
 
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
@@ -54,16 +55,13 @@ static const struct behavior_parameter_value_metadata mms_param_values[] = {
      .value = MS_TP_PTS_THRESHOLD_DECR},
     /* Device reset */
     {.display_name = "TPReset", .type = BEHAVIOR_PARAMETER_VALUE_TYPE_VALUE, .value = MS_TP_RESET},
-    /* Slow mode */
-    {.display_name = "SlowToggle",
+    /* Snipe speed */
+    {.display_name = "SnipeSpeed+",
      .type = BEHAVIOR_PARAMETER_VALUE_TYPE_VALUE,
-     .value = MS_TP_SLOW_MODE_TOGGLE},
-    {.display_name = "SlowOn",
+     .value = MS_SNIPE_SPEED_INCR},
+    {.display_name = "SnipeSpeed-",
      .type = BEHAVIOR_PARAMETER_VALUE_TYPE_VALUE,
-     .value = MS_TP_SLOW_MODE_ON},
-    {.display_name = "SlowOff",
-     .type = BEHAVIOR_PARAMETER_VALUE_TYPE_VALUE,
-     .value = MS_TP_SLOW_MODE_OFF},
+     .value = MS_SNIPE_SPEED_DECR},
     /* Scroll speed */
     {.display_name = "ScrollSpeed+",
      .type = BEHAVIOR_PARAMETER_VALUE_TYPE_VALUE,
@@ -118,12 +116,10 @@ static int on_keymap_binding_pressed(struct zmk_behavior_binding *binding,
     case MS_TP_RESET:
         return zmk_mouse_ps2_reset_device();
 
-    case MS_TP_SLOW_MODE_TOGGLE:
-        return zmk_mouse_ps2_slow_mode_toggle();
-    case MS_TP_SLOW_MODE_ON:
-        return zmk_mouse_ps2_slow_mode_set(true);
-    case MS_TP_SLOW_MODE_OFF:
-        return zmk_mouse_ps2_slow_mode_set(false);
+    case MS_SNIPE_SPEED_INCR:
+        return zmk_mouse_ps2_snipe_divisor_adjust(-INCREMENT_SNIPE_DIVISOR); // smaller divisor = faster
+    case MS_SNIPE_SPEED_DECR:
+        return zmk_mouse_ps2_snipe_divisor_adjust(INCREMENT_SNIPE_DIVISOR); // larger divisor = slower
 
     case MS_SCROLL_SPEED_INCR:
         return zmk_mouse_ps2_scroll_speed_adjust(-INCREMENT_SCROLL_SPEED); // Negative = faster

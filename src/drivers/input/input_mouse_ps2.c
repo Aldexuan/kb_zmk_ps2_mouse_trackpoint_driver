@@ -351,8 +351,8 @@ struct zmk_mouse_ps2_data {
     uint32_t wake_deadzone_start;
 
     /* Runtime behavioral state (ported from 0.1's zmk,input-listener-ps2). */
-    bool slow_mode_enabled;          /* Slow mode: halve cursor speed */
-    int16_t scroll_speed_adjustment; /* Scroll divisor offset, -50..+50; positive = slower */
+    int16_t snipe_divisor_adjustment; /* Snipe divisor offset; positive = slower */
+    int16_t scroll_speed_adjustment;  /* Scroll divisor offset, -50..+50; positive = slower */
 
     bool scroll_mode_key_pressed;  /* Set by the position-state listener */
     bool snipe_mode_key_pressed;   /* Set by the position-state listener */
@@ -1244,15 +1244,15 @@ void zmk_mouse_ps2_activity_move_mouse(int16_t mov_x, int16_t mov_y) {
 
     /* Snipe mode: divide movement for precise targeting. */
     if (zmk_mouse_ps2_in_snipe_mode(config, data)) {
-        int div = config->snipe_divisor > 0 ? config->snipe_divisor : 2;
+        int div = (config->snipe_divisor > 0 ? config->snipe_divisor : 2)
+                  + data->snipe_divisor_adjustment;
+        if (div < 1) {
+            div = 1;
+        } else if (div > 16) {
+            div = 16;
+        }
         mov_x = (int16_t)(mov_x / div);
         mov_y = (int16_t)(mov_y / div);
-    }
-
-    /* Slow mode: halve the cursor speed when enabled. */
-    if (data->slow_mode_enabled) {
-        mov_x /= 2;
-        mov_y /= 2;
     }
 
     bool have_x = zmk_mouse_ps2_is_non_zero_1d_movement(mov_x);
@@ -3431,21 +3431,27 @@ int zmk_mouse_ps2_reset_device(void) {
 }
 
 /* ============================================================================
- * Slow mode / scroll speed (runtime behavior commands, ported from 0.1)
+ * Snipe / scroll speed (runtime behavior commands, ported from 0.1)
  * ============================================================================ */
-int zmk_mouse_ps2_slow_mode_toggle(void) {
+int zmk_mouse_ps2_snipe_divisor_adjust(int amount) {
     struct zmk_mouse_ps2_data *data = &zmk_mouse_ps2_data;
 
-    data->slow_mode_enabled = !data->slow_mode_enabled;
-    LOG_INF("Slow mode %s", data->slow_mode_enabled ? "enabled" : "disabled");
-    return 0;
-}
+    int16_t new_adjustment = data->snipe_divisor_adjustment + amount;
 
-int zmk_mouse_ps2_slow_mode_set(bool enable) {
-    struct zmk_mouse_ps2_data *data = &zmk_mouse_ps2_data;
+    /* Bound the runtime offset; the effective divisor (devicetree default +
+     * this offset) is additionally clamped to [1, 16] in the move path. */
+    if (new_adjustment < -8) {
+        new_adjustment = -8;
+        LOG_WRN("Snipe divisor adjustment reached minimum (-8)");
+    } else if (new_adjustment > 8) {
+        new_adjustment = 8;
+        LOG_WRN("Snipe divisor adjustment reached maximum (+8)");
+    }
 
-    data->slow_mode_enabled = enable;
-    LOG_INF("Slow mode %s", enable ? "enabled" : "disabled");
+    data->snipe_divisor_adjustment = new_adjustment;
+
+    LOG_INF("Snipe divisor adjustment: %+d (positive = slower, negative = faster)",
+            new_adjustment);
     return 0;
 }
 

@@ -59,6 +59,18 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #define MOUSE_PS2_INTER_PACKET_GAP_MS CONFIG_ZMK_INPUT_MOUSE_PS2_INTER_PACKET_GAP_MS
 
 /*
+ * Snipe-mode speed ladder.
+ *
+ * A geometric divisor ladder so each step changes the cursor speed by roughly
+ * the same ratio (~0.75x per step), instead of the 1/div hyperbola produced by
+ * a linear +/-1 divisor (where 1->2 halves the speed but 15->16 is imperceptible).
+ * Level 0 = full speed (divisor 1); higher levels = slower. The devicetree
+ * `snipe-divisor` (default 2) is mapped onto the nearest level at init.
+ */
+static const uint8_t snipe_divisor_table[] = {1, 2, 3, 4, 6, 8, 12, 16, 24, 32};
+#define MOUSE_PS2_SNIPE_LEVEL_COUNT ARRAY_SIZE(snipe_divisor_table)
+
+/*
  * PS/2 Defines
  */
 
@@ -351,8 +363,10 @@ struct zmk_mouse_ps2_data {
     uint32_t wake_deadzone_start;
 
     /* Runtime behavioral state (ported from 0.1's zmk,input-listener-ps2). */
-    int16_t snipe_divisor_adjustment; /* Snipe divisor offset; positive = slower */
-    int16_t scroll_speed_adjustment;  /* Scroll divisor offset, -50..+50; positive = slower */
+    uint8_t snipe_level;     /* Snipe speed level, index into snipe_divisor_table */
+    int16_t snipe_residue_x; /* Snipe horizontal residue accumulator */
+    int16_t snipe_residue_y; /* Snipe vertical residue accumulator */
+    int16_t scroll_speed_adjustment; /* Scroll divisor offset, -50..+50; positive = slower */
 
     bool scroll_mode_key_pressed;  /* Set by the position-state listener */
     bool snipe_mode_key_pressed;   /* Set by the position-state listener */
@@ -1242,17 +1256,25 @@ void zmk_mouse_ps2_activity_move_mouse(int16_t mov_x, int16_t mov_y) {
     }
     data->in_scroll_mode = false;
 
-    /* Snipe mode: divide movement for precise targeting. */
+    /* Snipe mode: divide movement for precise targeting. The divisor comes
+     * from a geometric ladder, and a residue accumulator carries the truncated
+     * remainder so small movements are not floored to zero (which made the
+     * cursor lurch between "moving" and "dead" at certain levels). */
     if (zmk_mouse_ps2_in_snipe_mode(config, data)) {
-        int div = (config->snipe_divisor > 0 ? config->snipe_divisor : 2)
-                  + data->snipe_divisor_adjustment;
-        if (div < 1) {
-            div = 1;
-        } else if (div > 16) {
-            div = 16;
+        int div = snipe_divisor_table[data->snipe_level];
+
+        data->snipe_residue_x += mov_x;
+        data->snipe_residue_y += mov_y;
+
+        mov_x = (int16_t)(data->snipe_residue_x / div);
+        mov_y = (int16_t)(data->snipe_residue_y / div);
+
+        if (mov_x != 0) {
+            data->snipe_residue_x %= div;
         }
-        mov_x = (int16_t)(mov_x / div);
-        mov_y = (int16_t)(mov_y / div);
+        if (mov_y != 0) {
+            data->snipe_residue_y %= div;
+        }
     }
 
     bool have_x = zmk_mouse_ps2_is_non_zero_1d_movement(mov_x);
@@ -2441,6 +2463,26 @@ static int zmk_mouse_ps2_init(const struct device *dev) {
     return 0;
 }
 
+/* Map a devicetree snipe-divisor value onto the nearest ladder level. */
+static uint8_t zmk_mouse_ps2_snipe_divisor_to_level(int divisor) {
+    int best = 0;
+    int best_diff = divisor - snipe_divisor_table[0];
+    if (best_diff < 0) {
+        best_diff = -best_diff;
+    }
+    for (int i = 1; i < (int)MOUSE_PS2_SNIPE_LEVEL_COUNT; i++) {
+        int diff = divisor - snipe_divisor_table[i];
+        if (diff < 0) {
+            diff = -diff;
+        }
+        if (diff < best_diff) {
+            best_diff = diff;
+            best = i;
+        }
+    }
+    return (uint8_t)best;
+}
+
 static void zmk_mouse_ps2_init_thread(int dev_ptr, int unused) {
     struct zmk_mouse_ps2_data *data = &zmk_mouse_ps2_data;
     int err;
@@ -2459,6 +2501,10 @@ static void zmk_mouse_ps2_init_thread(int dev_ptr, int unused) {
     k_work_init_delayable(&data->packet_buffer_timeout, zmk_mouse_ps2_activity_packet_timout);
 
     const struct zmk_mouse_ps2_config *config = data->dev->config;
+
+    /* Map the devicetree snipe-divisor (default 2) onto the nearest geometric
+     * ladder level, so the initial snipe speed honours the board config. */
+    data->snipe_level = zmk_mouse_ps2_snipe_divisor_to_level(config->snipe_divisor);
 
     /* Assert VCC before doing anything else.
      *
@@ -3433,25 +3479,29 @@ int zmk_mouse_ps2_reset_device(void) {
 /* ============================================================================
  * Snipe / scroll speed (runtime behavior commands, ported from 0.1)
  * ============================================================================ */
-int zmk_mouse_ps2_snipe_divisor_adjust(int amount) {
+int zmk_mouse_ps2_snipe_speed_adjust(int delta) {
     struct zmk_mouse_ps2_data *data = &zmk_mouse_ps2_data;
 
-    int16_t new_adjustment = data->snipe_divisor_adjustment + amount;
-
-    /* Bound the runtime offset; the effective divisor (devicetree default +
-     * this offset) is additionally clamped to [1, 16] in the move path. */
-    if (new_adjustment < -8) {
-        new_adjustment = -8;
-        LOG_WRN("Snipe divisor adjustment reached minimum (-8)");
-    } else if (new_adjustment > 8) {
-        new_adjustment = 8;
-        LOG_WRN("Snipe divisor adjustment reached maximum (+8)");
+    int new_level = data->snipe_level + delta;
+    if (new_level < 0) {
+        new_level = 0;
+        LOG_WRN("Snipe speed reached maximum (level 0)");
+    } else if (new_level >= MOUSE_PS2_SNIPE_LEVEL_COUNT) {
+        new_level = MOUSE_PS2_SNIPE_LEVEL_COUNT - 1;
+        LOG_WRN("Snipe speed reached minimum (level %d)", new_level);
     }
 
-    data->snipe_divisor_adjustment = new_adjustment;
+    if (new_level != data->snipe_level) {
+        data->snipe_level = new_level;
+        /* Changing level changes the divisor, so residue accumulated under the
+         * old divisor would map to a wrong magnitude. Drop it to avoid a
+         * one-off jump right after the level change. */
+        data->snipe_residue_x = 0;
+        data->snipe_residue_y = 0;
+    }
 
-    LOG_INF("Snipe divisor adjustment: %+d (positive = slower, negative = faster)",
-            new_adjustment);
+    LOG_INF("Snipe speed level: %d/%d (divisor %d)", data->snipe_level,
+            MOUSE_PS2_SNIPE_LEVEL_COUNT - 1, snipe_divisor_table[data->snipe_level]);
     return 0;
 }
 

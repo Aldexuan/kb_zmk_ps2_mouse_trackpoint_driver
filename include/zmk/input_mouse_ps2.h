@@ -66,11 +66,11 @@ int zmk_mouse_ps2_power_up(void);
 int zmk_mouse_ps2_reset_device(void);
 
 /*
- * Snipe-mode divisor adjustment: offsets the snipe divisor (default 2).
- * Positive = larger divisor = slower cursor, negative = faster. The effective
- * divisor is clamped to [1, 16] at the point of use.
+ * Snipe-mode speed adjustment: steps the geometric divisor ladder up or down.
+ * Negative delta = smaller divisor = faster cursor, positive = slower. The
+ * initial level is derived from the devicetree snipe-divisor at init.
  */
-int zmk_mouse_ps2_snipe_divisor_adjust(int amount);
+int zmk_mouse_ps2_snipe_speed_adjust(int delta);
 
 /*
  * Scroll speed adjustment for scroll mode: offsets the scroll divisor pair.

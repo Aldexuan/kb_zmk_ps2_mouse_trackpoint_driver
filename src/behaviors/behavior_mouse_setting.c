@@ -12,7 +12,6 @@
 #define INCREMENT_TP_VALUE6 5
 #define INCREMENT_TP_PTS_THRESHOLD 1
 #define INCREMENT_SCROLL_SPEED 5
-#define INCREMENT_SNIPE_DIVISOR 1
 
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
@@ -117,9 +116,9 @@ static int on_keymap_binding_pressed(struct zmk_behavior_binding *binding,
         return zmk_mouse_ps2_reset_device();
 
     case MS_SNIPE_SPEED_INCR:
-        return zmk_mouse_ps2_snipe_divisor_adjust(-INCREMENT_SNIPE_DIVISOR); // smaller divisor = faster
+        return zmk_mouse_ps2_snipe_speed_adjust(-1); // lower level = faster
     case MS_SNIPE_SPEED_DECR:
-        return zmk_mouse_ps2_snipe_divisor_adjust(INCREMENT_SNIPE_DIVISOR); // larger divisor = slower
+        return zmk_mouse_ps2_snipe_speed_adjust(+1); // higher level = slower
 
     case MS_SCROLL_SPEED_INCR:
         return zmk_mouse_ps2_scroll_speed_adjust(-INCREMENT_SCROLL_SPEED); // Negative = faster

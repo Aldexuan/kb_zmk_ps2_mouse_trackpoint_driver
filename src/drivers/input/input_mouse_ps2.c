@@ -71,15 +71,40 @@ static const uint8_t snipe_divisor_table[] = {1, 2, 3, 4, 6, 8, 12, 16, 24, 32};
 #define MOUSE_PS2_SNIPE_LEVEL_COUNT ARRAY_SIZE(snipe_divisor_table)
 
 /*
- * Cursor speed gain ladder.
+ * Cursor speed gain ladder: a symmetric slow/fast "knob" applied only to normal
+ * cursor movement (never snipe or scroll), so the pointer can be driven both
+ * slower and faster than the TrackPoint's native output.
  *
- * A software multiplier applied only to normal cursor movement (never snipe or
- * scroll), so the pointer can be driven faster than the TrackPoint's hardware
- * sensitivity register (a single byte, capped at 255 = ~2x nominal) allows.
- * Integer multipliers keep "back to normal" obvious: level 0 = 1x.
+ * Each step is a rational multiplier num/den:
+ *   - slower-than-1x steps divide with a residue accumulator (same idea as
+ *     snipe mode) so small movements are carried instead of floored to zero,
+ *     which keeps slow motion smooth;
+ *   - faster-than-1x steps use integer multiplication (no residue, no jitter).
+ * Level 0 = 1x is the "back to normal" position. Level indices are signed so
+ * negative levels mean "slower than normal".
  */
-static const uint8_t cursor_gain_table[] = {1, 2, 3, 4, 6, 8, 12, 16};
+struct cursor_gain_step {
+    int16_t num;       /* multiplier numerator */
+    int16_t den;       /* multiplier denominator */
+    const char *label; /* human-readable speed for logs */
+};
+
+static const struct cursor_gain_step cursor_gain_table[] = {
+    {1, 4, "0.25x"}, /* level -2 */
+    {1, 2, "0.5x"},  /* level -1 */
+    {1, 1, "1x"},    /* level  0 */
+    {2, 1, "2x"},    /* level +1 */
+    {3, 1, "3x"},    /* level +2 */
+    {4, 1, "4x"},    /* level +3 */
+    {6, 1, "6x"},    /* level +4 */
+    {8, 1, "8x"},    /* level +5 */
+};
 #define MOUSE_PS2_CURSOR_GAIN_LEVEL_COUNT ARRAY_SIZE(cursor_gain_table)
+/* Number of "slower than 1x" steps; level 0 (1x) sits right after them. */
+#define MOUSE_PS2_CURSOR_GAIN_LEVEL_OFFSET 2
+#define MOUSE_PS2_CURSOR_GAIN_LEVEL_MIN (-MOUSE_PS2_CURSOR_GAIN_LEVEL_OFFSET)
+#define MOUSE_PS2_CURSOR_GAIN_LEVEL_MAX                                             \
+    (MOUSE_PS2_CURSOR_GAIN_LEVEL_COUNT - 1 - MOUSE_PS2_CURSOR_GAIN_LEVEL_OFFSET)
 
 /*
  * PS/2 Defines
@@ -383,8 +408,10 @@ struct zmk_mouse_ps2_data {
     int16_t snipe_residue_y; /* Snipe vertical residue accumulator */
     int16_t scroll_speed_adjustment; /* Scroll divisor offset, -50..+50; positive = slower */
 
-    uint8_t cursor_gain_level;   /* Cursor gain level, index into cursor_gain_table */
+    int8_t cursor_gain_level;    /* Cursor gain level, signed index into cursor_gain_table */
     bool cursor_gain_enabled;    /* Cursor gain on/off (persisted) */
+    int32_t cursor_gain_residue_x; /* Cursor gain horizontal residue accumulator */
+    int32_t cursor_gain_residue_y; /* Cursor gain vertical residue accumulator */
 
     bool scroll_mode_key_pressed;  /* Set by the position-state listener */
     bool snipe_mode_key_pressed;   /* Set by the position-state listener */
@@ -1303,11 +1330,24 @@ void zmk_mouse_ps2_activity_move_mouse(int16_t mov_x, int16_t mov_y) {
 
     /* Cursor speed gain: a software multiplier applied to normal cursor
      * movement only. Snipe must stay precise/slow and scroll is handled (and
-     * returned) above, so neither is amplified. */
+     * returned) above, so neither is affected. Slower-than-1x steps divide with
+     * a residue accumulator (smooth); faster steps multiply (integer, no jitter). */
     if (!snipe && data->cursor_gain_enabled) {
-        int gain = cursor_gain_table[data->cursor_gain_level];
-        mov_x = (int16_t)(mov_x * gain);
-        mov_y = (int16_t)(mov_y * gain);
+        const struct cursor_gain_step *step =
+            &cursor_gain_table[data->cursor_gain_level + MOUSE_PS2_CURSOR_GAIN_LEVEL_OFFSET];
+
+        data->cursor_gain_residue_x += (int32_t)mov_x * step->num;
+        data->cursor_gain_residue_y += (int32_t)mov_y * step->num;
+
+        mov_x = (int16_t)(data->cursor_gain_residue_x / step->den);
+        mov_y = (int16_t)(data->cursor_gain_residue_y / step->den);
+
+        if (mov_x != 0) {
+            data->cursor_gain_residue_x %= step->den;
+        }
+        if (mov_y != 0) {
+            data->cursor_gain_residue_y %= step->den;
+        }
     }
 
     bool have_x = zmk_mouse_ps2_is_non_zero_1d_movement(mov_x);
@@ -2372,8 +2412,8 @@ int zmk_mouse_ps2_settings_log() {
              data->tp_sensitivity, data->tp_neg_inertia, data->tp_value6, data->tp_pts_threshold);
 
     LOG_INF("Current settings... %s", settings_str);
-    LOG_INF("Cursor gain: level %d/%d (%dx), %s", data->cursor_gain_level,
-            MOUSE_PS2_CURSOR_GAIN_LEVEL_COUNT - 1, cursor_gain_table[data->cursor_gain_level],
+    LOG_INF("Cursor gain: level %d (%s), %s", data->cursor_gain_level,
+            cursor_gain_table[data->cursor_gain_level + MOUSE_PS2_CURSOR_GAIN_LEVEL_OFFSET].label,
             data->cursor_gain_enabled ? "enabled" : "disabled");
 
     return 0;
@@ -2451,12 +2491,17 @@ static int zmk_mouse_ps2_settings_restore(const char *name, size_t len, settings
 
         return zmk_mouse_ps2_tp_pts_threshold_set(setting_val);
     } else if (strcmp(name, MOUSE_PS2_ST_CURSOR_GAIN_LEVEL) == 0) {
-        if (setting_val >= MOUSE_PS2_CURSOR_GAIN_LEVEL_COUNT) {
-            LOG_WRN("Stored cursor gain level %d out of range; clamping to %d", setting_val,
-                    MOUSE_PS2_CURSOR_GAIN_LEVEL_COUNT - 1);
-            setting_val = MOUSE_PS2_CURSOR_GAIN_LEVEL_COUNT - 1;
+        int8_t level = (int8_t)setting_val;
+        if (level < MOUSE_PS2_CURSOR_GAIN_LEVEL_MIN) {
+            LOG_WRN("Stored cursor gain level %d out of range; clamping to %d", (int)level,
+                    MOUSE_PS2_CURSOR_GAIN_LEVEL_MIN);
+            level = MOUSE_PS2_CURSOR_GAIN_LEVEL_MIN;
+        } else if (level > MOUSE_PS2_CURSOR_GAIN_LEVEL_MAX) {
+            LOG_WRN("Stored cursor gain level %d out of range; clamping to %d", (int)level,
+                    MOUSE_PS2_CURSOR_GAIN_LEVEL_MAX);
+            level = MOUSE_PS2_CURSOR_GAIN_LEVEL_MAX;
         }
-        data->cursor_gain_level = setting_val;
+        data->cursor_gain_level = level;
         return 0;
     } else if (strcmp(name, MOUSE_PS2_ST_CURSOR_GAIN_ENABLED) == 0) {
         data->cursor_gain_enabled = (setting_val != 0);
@@ -3590,12 +3635,14 @@ int zmk_mouse_ps2_cursor_gain_adjust(int delta) {
     struct zmk_mouse_ps2_data *data = &zmk_mouse_ps2_data;
 
     int new_level = data->cursor_gain_level + delta;
-    if (new_level < 0) {
-        new_level = 0;
-        LOG_WRN("Cursor gain reached minimum (1x)");
-    } else if (new_level >= MOUSE_PS2_CURSOR_GAIN_LEVEL_COUNT) {
-        new_level = MOUSE_PS2_CURSOR_GAIN_LEVEL_COUNT - 1;
-        LOG_WRN("Cursor gain reached maximum (%dx)", cursor_gain_table[new_level]);
+    if (new_level < MOUSE_PS2_CURSOR_GAIN_LEVEL_MIN) {
+        new_level = MOUSE_PS2_CURSOR_GAIN_LEVEL_MIN;
+        LOG_WRN("Cursor gain reached minimum (%s)",
+                cursor_gain_table[new_level + MOUSE_PS2_CURSOR_GAIN_LEVEL_OFFSET].label);
+    } else if (new_level > MOUSE_PS2_CURSOR_GAIN_LEVEL_MAX) {
+        new_level = MOUSE_PS2_CURSOR_GAIN_LEVEL_MAX;
+        LOG_WRN("Cursor gain reached maximum (%s)",
+                cursor_gain_table[new_level + MOUSE_PS2_CURSOR_GAIN_LEVEL_OFFSET].label);
     }
 
     if (new_level != data->cursor_gain_level) {
@@ -3603,8 +3650,8 @@ int zmk_mouse_ps2_cursor_gain_adjust(int delta) {
         zmk_mouse_ps2_settings_save();
     }
 
-    LOG_INF("Cursor gain level: %d/%d (%dx, %s)", data->cursor_gain_level,
-            MOUSE_PS2_CURSOR_GAIN_LEVEL_COUNT - 1, cursor_gain_table[data->cursor_gain_level],
+    LOG_INF("Cursor gain level: %d (%s, %s)", data->cursor_gain_level,
+            cursor_gain_table[data->cursor_gain_level + MOUSE_PS2_CURSOR_GAIN_LEVEL_OFFSET].label,
             data->cursor_gain_enabled ? "on" : "off");
     return 0;
 }
@@ -3615,8 +3662,8 @@ int zmk_mouse_ps2_cursor_gain_set_enabled(bool enabled) {
     data->cursor_gain_enabled = enabled;
     zmk_mouse_ps2_settings_save();
 
-    LOG_INF("Cursor gain %s (%dx)", enabled ? "ON" : "OFF",
-            cursor_gain_table[data->cursor_gain_level]);
+    LOG_INF("Cursor gain %s (%s)", enabled ? "ON" : "OFF",
+            cursor_gain_table[data->cursor_gain_level + MOUSE_PS2_CURSOR_GAIN_LEVEL_OFFSET].label);
     return 0;
 }
 

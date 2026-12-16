@@ -77,3 +77,17 @@ int zmk_mouse_ps2_snipe_speed_adjust(int delta);
  * Range -50..+50. Positive = slower scrolling, negative = faster.
  */
 int zmk_mouse_ps2_scroll_speed_adjust(int amount);
+
+/*
+ * Cursor speed gain: a software multiplier applied only to normal (non-snipe,
+ * non-scroll) cursor movement, so the pointer can go faster than the hardware
+ * sensitivity register (0-255) allows. The gain is a geometric ladder of
+ * integer multipliers; level 0 = 1x (no change). It is gated by an on/off
+ * state, both of which are persisted.
+ *
+ * zmk_mouse_ps2_cursor_gain_adjust(): step the gain ladder. Positive delta =
+ * larger multiplier = faster. zmk_mouse_ps2_cursor_gain_set_enabled(): turn the
+ * gain on or off; when off, cursor movement is 1:1 regardless of the level.
+ */
+int zmk_mouse_ps2_cursor_gain_adjust(int delta);
+int zmk_mouse_ps2_cursor_gain_set_enabled(bool enabled);

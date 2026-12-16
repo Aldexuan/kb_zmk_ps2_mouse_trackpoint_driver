@@ -71,6 +71,17 @@ static const uint8_t snipe_divisor_table[] = {1, 2, 3, 4, 6, 8, 12, 16, 24, 32};
 #define MOUSE_PS2_SNIPE_LEVEL_COUNT ARRAY_SIZE(snipe_divisor_table)
 
 /*
+ * Cursor speed gain ladder.
+ *
+ * A software multiplier applied only to normal cursor movement (never snipe or
+ * scroll), so the pointer can be driven faster than the TrackPoint's hardware
+ * sensitivity register (a single byte, capped at 255 = ~2x nominal) allows.
+ * Integer multipliers keep "back to normal" obvious: level 0 = 1x.
+ */
+static const uint8_t cursor_gain_table[] = {1, 2, 3, 4, 6, 8, 12, 16};
+#define MOUSE_PS2_CURSOR_GAIN_LEVEL_COUNT ARRAY_SIZE(cursor_gain_table)
+
+/*
  * PS/2 Defines
  */
 
@@ -155,6 +166,10 @@ static const uint8_t snipe_divisor_table[] = {1, 2, 3, 4, 6, 8, 12, 16, 24, 32};
 #define MOUSE_PS2_CMD_TP_SET_PTS_THRESHOLD_MIN 0
 #define MOUSE_PS2_CMD_TP_SET_PTS_THRESHOLD_MAX 255
 #define MOUSE_PS2_CMD_TP_SET_PTS_THRESHOLD_DEFAULT 0x08
+
+// Cursor speed gain (software multiplier, not a TrackPoint register)
+#define MOUSE_PS2_ST_CURSOR_GAIN_LEVEL "cursor_gain_level"
+#define MOUSE_PS2_ST_CURSOR_GAIN_ENABLED "cursor_gain_enabled"
 
 // Trackpoint Config Bits
 #define MOUSE_PS2_TP_CONFIG_BIT_PRESS_TO_SELECT 0x00
@@ -368,6 +383,9 @@ struct zmk_mouse_ps2_data {
     int16_t snipe_residue_y; /* Snipe vertical residue accumulator */
     int16_t scroll_speed_adjustment; /* Scroll divisor offset, -50..+50; positive = slower */
 
+    uint8_t cursor_gain_level;   /* Cursor gain level, index into cursor_gain_table */
+    bool cursor_gain_enabled;    /* Cursor gain on/off (persisted) */
+
     bool scroll_mode_key_pressed;  /* Set by the position-state listener */
     bool snipe_mode_key_pressed;   /* Set by the position-state listener */
     bool in_scroll_mode;           /* Scroll mode was active on the previous movement */
@@ -468,6 +486,11 @@ static struct zmk_mouse_ps2_data zmk_mouse_ps2_data = {
     .tp_neg_inertia = MOUSE_PS2_CMD_TP_SET_NEG_INERTIA_DEFAULT,
     .tp_value6 = MOUSE_PS2_CMD_TP_SET_VALUE6_UPPER_PLATEAU_SPEED_DEFAULT,
     .tp_pts_threshold = MOUSE_PS2_CMD_TP_SET_PTS_THRESHOLD_DEFAULT,
+
+    // Cursor gain defaults to "off at 1x" so a fresh boot behaves exactly as
+    // before this feature existed.
+    .cursor_gain_level = 0,
+    .cursor_gain_enabled = false,
 };
 
 static int allowed_sampling_rates[] = {
@@ -1260,7 +1283,8 @@ void zmk_mouse_ps2_activity_move_mouse(int16_t mov_x, int16_t mov_y) {
      * from a geometric ladder, and a residue accumulator carries the truncated
      * remainder so small movements are not floored to zero (which made the
      * cursor lurch between "moving" and "dead" at certain levels). */
-    if (zmk_mouse_ps2_in_snipe_mode(config, data)) {
+    bool snipe = zmk_mouse_ps2_in_snipe_mode(config, data);
+    if (snipe) {
         int div = snipe_divisor_table[data->snipe_level];
 
         data->snipe_residue_x += mov_x;
@@ -1275,6 +1299,15 @@ void zmk_mouse_ps2_activity_move_mouse(int16_t mov_x, int16_t mov_y) {
         if (mov_y != 0) {
             data->snipe_residue_y %= div;
         }
+    }
+
+    /* Cursor speed gain: a software multiplier applied to normal cursor
+     * movement only. Snipe must stay precise/slow and scroll is handled (and
+     * returned) above, so neither is amplified. */
+    if (!snipe && data->cursor_gain_enabled) {
+        int gain = cursor_gain_table[data->cursor_gain_level];
+        mov_x = (int16_t)(mov_x * gain);
+        mov_y = (int16_t)(mov_y * gain);
     }
 
     bool have_x = zmk_mouse_ps2_is_non_zero_1d_movement(mov_x);
@@ -2276,6 +2309,11 @@ static void zmk_mouse_ps2_settings_save_work(struct k_work *work) {
                                         sizeof(data->tp_value6));
     zmk_mouse_ps2_settings_save_setting(MOUSE_PS2_ST_TP_PTS_THRESHOLD, &data->tp_pts_threshold,
                                         sizeof(data->tp_pts_threshold));
+    zmk_mouse_ps2_settings_save_setting(MOUSE_PS2_ST_CURSOR_GAIN_LEVEL, &data->cursor_gain_level,
+                                        sizeof(data->cursor_gain_level));
+    zmk_mouse_ps2_settings_save_setting(MOUSE_PS2_ST_CURSOR_GAIN_ENABLED,
+                                        &data->cursor_gain_enabled,
+                                        sizeof(data->cursor_gain_enabled));
 }
 #endif
 
@@ -2292,12 +2330,19 @@ int zmk_mouse_ps2_settings_save() {
 }
 
 int zmk_mouse_ps2_settings_reset() {
+    struct zmk_mouse_ps2_data *data = &zmk_mouse_ps2_data;
 
     LOG_INF("Deleting runtime settings...");
     zmk_mouse_ps2_settings_reset_setting(MOUSE_PS2_ST_TP_SENSITIVITY);
     zmk_mouse_ps2_settings_reset_setting(MOUSE_PS2_ST_TP_NEG_INERTIA);
     zmk_mouse_ps2_settings_reset_setting(MOUSE_PS2_ST_TP_VALUE6);
     zmk_mouse_ps2_settings_reset_setting(MOUSE_PS2_ST_TP_PTS_THRESHOLD);
+    zmk_mouse_ps2_settings_reset_setting(MOUSE_PS2_ST_CURSOR_GAIN_LEVEL);
+    zmk_mouse_ps2_settings_reset_setting(MOUSE_PS2_ST_CURSOR_GAIN_ENABLED);
+
+    /* Restore the in-memory gain state too: level back to 1x and off. */
+    data->cursor_gain_level = 0;
+    data->cursor_gain_enabled = false;
 
     LOG_INF("Restoring default settings to TP..");
     zmk_mouse_ps2_tp_sensitivity_set(MOUSE_PS2_CMD_TP_SET_SENSITIVITY_DEFAULT);
@@ -2327,6 +2372,9 @@ int zmk_mouse_ps2_settings_log() {
              data->tp_sensitivity, data->tp_neg_inertia, data->tp_value6, data->tp_pts_threshold);
 
     LOG_INF("Current settings... %s", settings_str);
+    LOG_INF("Cursor gain: level %d/%d (%dx), %s", data->cursor_gain_level,
+            MOUSE_PS2_CURSOR_GAIN_LEVEL_COUNT - 1, cursor_gain_table[data->cursor_gain_level],
+            data->cursor_gain_enabled ? "enabled" : "disabled");
 
     return 0;
 }
@@ -2402,6 +2450,17 @@ static int zmk_mouse_ps2_settings_restore(const char *name, size_t len, settings
         }
 
         return zmk_mouse_ps2_tp_pts_threshold_set(setting_val);
+    } else if (strcmp(name, MOUSE_PS2_ST_CURSOR_GAIN_LEVEL) == 0) {
+        if (setting_val >= MOUSE_PS2_CURSOR_GAIN_LEVEL_COUNT) {
+            LOG_WRN("Stored cursor gain level %d out of range; clamping to %d", setting_val,
+                    MOUSE_PS2_CURSOR_GAIN_LEVEL_COUNT - 1);
+            setting_val = MOUSE_PS2_CURSOR_GAIN_LEVEL_COUNT - 1;
+        }
+        data->cursor_gain_level = setting_val;
+        return 0;
+    } else if (strcmp(name, MOUSE_PS2_ST_CURSOR_GAIN_ENABLED) == 0) {
+        data->cursor_gain_enabled = (setting_val != 0);
+        return 0;
     }
 
     return -EINVAL;
@@ -3524,6 +3583,40 @@ int zmk_mouse_ps2_scroll_speed_adjust(int amount) {
     LOG_INF("Scroll speed adjustment: %+d (positive = slower, negative = faster)",
             new_adjustment);
 
+    return 0;
+}
+
+int zmk_mouse_ps2_cursor_gain_adjust(int delta) {
+    struct zmk_mouse_ps2_data *data = &zmk_mouse_ps2_data;
+
+    int new_level = data->cursor_gain_level + delta;
+    if (new_level < 0) {
+        new_level = 0;
+        LOG_WRN("Cursor gain reached minimum (1x)");
+    } else if (new_level >= MOUSE_PS2_CURSOR_GAIN_LEVEL_COUNT) {
+        new_level = MOUSE_PS2_CURSOR_GAIN_LEVEL_COUNT - 1;
+        LOG_WRN("Cursor gain reached maximum (%dx)", cursor_gain_table[new_level]);
+    }
+
+    if (new_level != data->cursor_gain_level) {
+        data->cursor_gain_level = new_level;
+        zmk_mouse_ps2_settings_save();
+    }
+
+    LOG_INF("Cursor gain level: %d/%d (%dx, %s)", data->cursor_gain_level,
+            MOUSE_PS2_CURSOR_GAIN_LEVEL_COUNT - 1, cursor_gain_table[data->cursor_gain_level],
+            data->cursor_gain_enabled ? "on" : "off");
+    return 0;
+}
+
+int zmk_mouse_ps2_cursor_gain_set_enabled(bool enabled) {
+    struct zmk_mouse_ps2_data *data = &zmk_mouse_ps2_data;
+
+    data->cursor_gain_enabled = enabled;
+    zmk_mouse_ps2_settings_save();
+
+    LOG_INF("Cursor gain %s (%dx)", enabled ? "ON" : "OFF",
+            cursor_gain_table[data->cursor_gain_level]);
     return 0;
 }
 

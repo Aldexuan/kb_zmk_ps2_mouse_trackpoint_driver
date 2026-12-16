@@ -61,6 +61,19 @@ static const struct behavior_parameter_value_metadata mms_param_values[] = {
     {.display_name = "SnipeSpeed-",
      .type = BEHAVIOR_PARAMETER_VALUE_TYPE_VALUE,
      .value = MS_SNIPE_SPEED_DECR},
+    /* Cursor speed gain */
+    {.display_name = "Gain+",
+     .type = BEHAVIOR_PARAMETER_VALUE_TYPE_VALUE,
+     .value = MS_CURSOR_GAIN_INCR},
+    {.display_name = "Gain-",
+     .type = BEHAVIOR_PARAMETER_VALUE_TYPE_VALUE,
+     .value = MS_CURSOR_GAIN_DECR},
+    {.display_name = "GainOn",
+     .type = BEHAVIOR_PARAMETER_VALUE_TYPE_VALUE,
+     .value = MS_CURSOR_GAIN_ON},
+    {.display_name = "GainOff",
+     .type = BEHAVIOR_PARAMETER_VALUE_TYPE_VALUE,
+     .value = MS_CURSOR_GAIN_OFF},
     /* Scroll speed */
     {.display_name = "ScrollSpeed+",
      .type = BEHAVIOR_PARAMETER_VALUE_TYPE_VALUE,
@@ -119,6 +132,15 @@ static int on_keymap_binding_pressed(struct zmk_behavior_binding *binding,
         return zmk_mouse_ps2_snipe_speed_adjust(-1); // lower level = faster
     case MS_SNIPE_SPEED_DECR:
         return zmk_mouse_ps2_snipe_speed_adjust(+1); // higher level = slower
+
+    case MS_CURSOR_GAIN_INCR:
+        return zmk_mouse_ps2_cursor_gain_adjust(+1); // higher multiplier = faster
+    case MS_CURSOR_GAIN_DECR:
+        return zmk_mouse_ps2_cursor_gain_adjust(-1); // lower multiplier = slower
+    case MS_CURSOR_GAIN_ON:
+        return zmk_mouse_ps2_cursor_gain_set_enabled(true);
+    case MS_CURSOR_GAIN_OFF:
+        return zmk_mouse_ps2_cursor_gain_set_enabled(false);
 
     case MS_SCROLL_SPEED_INCR:
         return zmk_mouse_ps2_scroll_speed_adjust(-INCREMENT_SCROLL_SPEED); // Negative = faster

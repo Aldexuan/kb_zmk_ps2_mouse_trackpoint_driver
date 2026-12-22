@@ -24,6 +24,14 @@ LOG_MODULE_REGISTER(ps2_uart);
  * Pin Control
  */
 
+/* The DYA Zephyr fork's UARTE half-duplex support adds a third "tx" pinctrl
+ * state (pinctrl-2) to the UART node and defines this alias in its UARTE
+ * driver. This driver includes the parent UART node's pinctrl config as well,
+ * so the alias must also be visible here when that state is present. */
+#ifndef PINCTRL_STATE_TX
+#define PINCTRL_STATE_TX PINCTRL_STATE_PRIV_START
+#endif
+
 PINCTRL_DT_DEFINE(DT_INST_BUS(0));
 
 /*

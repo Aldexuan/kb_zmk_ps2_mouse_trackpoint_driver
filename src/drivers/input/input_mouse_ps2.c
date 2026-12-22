@@ -1004,13 +1004,27 @@ static bool zmk_mouse_ps2_is_non_zero_1d_movement(int16_t speed) { return speed 
  * zero-latency) or by the highest active layer (fallback). The settings live
  * on the zmk,input-mouse-ps2 node.
  */
+/*
+ * True when the highest active layer is the given devicetree layer position.
+ *
+ * Newer ZMK splits layers into a stable layer ID and a reorderable layer
+ * index (DYA Studio enables layer reordering). zmk_keymap_highest_layer_active()
+ * returns the current index, while the devicetree scroll/snipe-layer values
+ * identify layers by their stable ID, so translate before comparing.
+ */
+static bool zmk_mouse_ps2_highest_layer_is(int layer) {
+    zmk_keymap_layer_index_t highest = zmk_keymap_highest_layer_active();
+
+    return zmk_keymap_layer_index_to_id(highest) == (zmk_keymap_layer_id_t)layer;
+}
+
 static bool zmk_mouse_ps2_in_scroll_mode(const struct zmk_mouse_ps2_config *config,
                                          struct zmk_mouse_ps2_data *data) {
     if (config->scroll_mode_key_position >= 0) {
         return data->scroll_mode_key_pressed;
     }
     if (config->scroll_layer >= 0) {
-        return zmk_keymap_highest_layer_active() == config->scroll_layer;
+        return zmk_mouse_ps2_highest_layer_is(config->scroll_layer);
     }
     return false;
 }
@@ -1021,7 +1035,7 @@ static bool zmk_mouse_ps2_in_snipe_mode(const struct zmk_mouse_ps2_config *confi
         return data->snipe_mode_key_pressed;
     }
     if (config->snipe_layer >= 0) {
-        return zmk_keymap_highest_layer_active() == config->snipe_layer;
+        return zmk_mouse_ps2_highest_layer_is(config->snipe_layer);
     }
     return false;
 }
